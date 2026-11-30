@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { createHash } from "node:crypto";
 // drover CLI: start a project's coordinator, talk to it, run routines, list tasks.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -135,7 +136,18 @@ async function main() {
       const text = (out.stdout ?? "").trim();
       if (out.status !== 0 && !r.run) return; // check failed or nothing new
       if (!text) return;
-      if (r.run) return void say(p, `${r.title}:\n\n${text.slice(0, 6000)}`, `routine ${r.name}`);
+      if (r.run) {
+        // the same message again within 6 h (a failure that repeats every run) is said once
+        const sig = createHash("sha1").update(text).digest("hex");
+        let repeat = false;
+        updateState(p, (s: any) => {
+          const last = (s.routineOut ??= {})[r.name];
+          repeat = last?.sig === sig && Date.now() - last.at < 6 * 3600e3;
+          if (!repeat) s.routineOut[r.name] = { sig, at: Date.now() };
+        });
+        if (!repeat) say(p, `${r.title}:\n\n${text.slice(0, 6000)}`, `routine ${r.name}`);
+        return;
+      }
       const open = listTasks(p).some((t) => ["working", "needs-you"].includes(t.state) && t.of === `routine:${r.name}`);
       if (open) return;
       await spawnTask(p, { role: r.role!, title: r.title, brief: `${r.body}\n\n## What the check found\n\n${text.slice(0, 20000)}`, routine: r.name },
