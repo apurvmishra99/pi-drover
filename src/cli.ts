@@ -1,0 +1,180 @@
+#!/usr/bin/env bun
+// drover CLI: start a project's coordinator, talk to it, run routines, list tasks.
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { HOME, findCoordinator, rememberPlacement, findProject, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
+
+const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
+const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
+const [cmd, ...rest] = process.argv.slice(2);
+
+function project(dirArg?: string) {
+  const p = dirArg && fs.existsSync(path.join(dirArg, "drover.json")) ? loadProject(dirArg) : findProject(process.cwd());
+  if (!p) throw new Error("not in a drover project (no drover.json here or above); pass its folder");
+  return p;
+}
+
+const coordinator = findCoordinator;
+
+async function main() {
+  switch (cmd) {
+    case "up": {
+      // Start the coordinator, or say where it already runs. It resumes its own recorded session.
+      const p = project(rest[0]);
+      register(p.dir);
+      const c = await coordinator(p);
+      if (c) return console.log(`${p.name} coordinator is running in ${c.address}`);
+      return console.log(`${p.name} coordinator started in ${await startCoordinator(p, EXT)}`);
+    }
+    case "say": {
+      // drover say [folder] "message" [--from name]
+      const from = rest.includes("--from") ? rest.splice(rest.indexOf("--from"), 2)[1] : "owner";
+      const hasFolder = rest.length > 0 && fs.existsSync(path.join(rest[0], "drover.json"));
+      const p = project(hasFolder ? rest.shift() : undefined);
+      const msg = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
+      return console.log(`queued for ${p.name}: ${say(p, msg, from)}`);
+    }
+    case "wake": {
+      // drover wake [folder] KEY "message": tell a task's agent, resuming its own session if it has stopped
+      const hasFolder = rest.length > 0 && fs.existsSync(path.join(rest[0], "drover.json"));
+      const p = project(hasFolder ? rest.shift() : undefined);
+      const key = rest.shift();
+      if (!key) throw new Error('usage: drover wake [folder] KEY "message"');
+      const msg = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
+      return console.log(await wakeTask(p, key.toUpperCase(), msg));
+    }
+    case "spawn": {
+      // drover spawn [folder] --role R --title T (--brief "text" | --brief-file F) [--repo X] [--of KEY]
+      const opt = (k: string) => (rest.includes(k) ? rest.splice(rest.indexOf(k), 2)[1] : undefined);
+      const role = opt("--role"), title = opt("--title"), repo = opt("--repo"), of = opt("--of");
+      const briefFile = opt("--brief-file");
+      const brief = opt("--brief") ?? (briefFile ? fs.readFileSync(briefFile, "utf8") : undefined);
+      if (!role || !title || !brief) throw new Error("need --role, --title and --brief or --brief-file");
+      const p = project(rest[0]);
+      const t = await spawnTask(p, { role, title, brief, repo, of }, (await coordinator(p))?.address);
+      return console.log(`${t.key} started: ${t.role} in ${t.terminal}`);
+    }
+    case "tick": {
+      // Every minute (systemd timer). Routines with a role start their agent here (one open run at a time); the
+      // others go to the coordinator's inbox. Its news reaches the coordinator like any task's.
+      for (const dir of registeredProjects()) {
+        let p;
+        try {
+          p = loadProject(dir);
+        } catch {
+          continue;
+        }
+        // A coordinator whose pi died was replaced by a shell (--keep): start pi again in its place. One that was
+        // stopped on purpose (no terminal) stays stopped.
+        let c = await coordinator(p);
+        if (c && ["bash", "sh", "zsh"].includes(c.agent)) {
+          rememberPlacement(p, (await hc(["get", c.address]).catch(() => ({})))?.labels);
+          await hc(["kill", c.address]).catch(() => {});
+          await hc(["rm", c.address]).catch(() => {});
+          c = { address: await startCoordinator(p, EXT) };
+          say(p, "Your pi process had died and was restarted by drover tick; check drover_tasks for anything you missed.", "drover");
+        }
+        const last = readState(p).routines;
+        // Only a run still working (or blocked) holds its routine back. A finished run waiting to be read and closed
+        // doesn't: the coordinator being busy or down must never stop the monitors.
+        const open = new Set(listTasks(p).filter((t) => ["working", "needs-you"].includes(t.state)).map((t) => t.of));
+        const parent = c?.address;
+        for (const r of loadRoutines(p)) {
+          if (!routineDue(r, last[r.name])) continue;
+          updateState(p, (s) => void (s.routines[r.name] = Date.now()));
+          if (r.role && open.has(`routine:${r.name}`)) {
+            console.log(`${p.name}: ${r.name} skipped, its last run is still open`);
+            continue;
+          }
+          try {
+            if (r.check || r.run) {
+              // scripts run detached in their own terminal (`drover routine-run`), never inside the minute timer
+              await hc(["run", "--bg", "--no-parent", "--no-notify", "--rm", "--name", `${p.name}-${r.name}`.slice(0, 32), "--cwd", p.dir,
+                "--label", `drover.project=${p.name}`, "--label", `drover.routine=${r.name}`,
+                "--", "env", `PATH=${process.env.PATH}`, BIN, "routine-run", p.dir, r.name]);
+              console.log(`${p.name}: ${r.name} script started`);
+            } else if (r.role) {
+              const t = await spawnTask(p, { role: r.role, title: r.title, brief: r.body, routine: r.name }, parent);
+              console.log(`${p.name}: ${r.name} started as ${t.key}`);
+            } else say(p, r.body, `routine ${r.name}`);
+          } catch (e: any) {
+            say(p, `Routine ${r.name} did not start: ${e.message}`, "drover");
+          }
+        }
+      }
+      return;
+    }
+    case "rotate": {
+      // A fresh coordinator session (daily timer, after the dream): wait until it is idle, stop it, start a new session
+      // that rebuilds from memory/now.md and the task files. Long sessions drift and cost: every call re-reads them.
+      const targets = rest[0] ? [project(rest[0]).dir] : registeredProjects();
+      for (const dir of targets) {
+        const p = loadProject(dir);
+        const c = await coordinator(p);
+        if (!c) continue; // stopped on purpose: leave it
+        await hc(["wait", c.address, "--timeout", "1800"], 1900e3).catch(() => {});
+        rememberPlacement(p, (await hc(["get", c.address]).catch(() => ({})))?.labels);
+        await hc(["kill", c.address]).catch(() => {});
+        await hc(["rm", c.address]).catch(() => {});
+        updateState(p, (s) => void delete s.coordinatorSession);
+        const addr = await startCoordinator(p, EXT);
+        say(p, "Fresh session (daily rotation, so context stays small). Read memory/now.md, memory/lessons.md and AGENTS.md, " +
+          "check drover_tasks and the newest files in inbox/.done/ (and .drover/handoff.md if it is there), then carry on. Nothing needs saying to the owner unless something is waiting on him.", "drover");
+        console.log(`${p.name}: coordinator rotated to ${addr}`);
+      }
+      return;
+    }
+    case "routine-run": {
+      // drover routine-run <folder> <routine>: the script half of a routine (see lib.ts, routines).
+      const p = loadProject(rest[0]);
+      const r = loadRoutines(p).find((x) => x.name === rest[1]);
+      if (!r) throw new Error(`no routine ${rest[1]}`);
+      const sh = (cmd: string) => spawnSync("bash", ["-lc", cmd], { cwd: p.dir, encoding: "utf8", timeout: 20 * 60e3, env: { ...process.env } });
+      const out = sh((r.check ?? r.run)!);
+      const text = (out.stdout ?? "").trim();
+      if (out.status !== 0 && !r.run) return; // check failed or nothing new
+      if (!text) return;
+      if (r.run) return void say(p, `${r.title}:\n\n${text.slice(0, 6000)}`, `routine ${r.name}`);
+      const open = listTasks(p).some((t) => ["working", "needs-you"].includes(t.state) && t.of === `routine:${r.name}`);
+      if (open) return;
+      await spawnTask(p, { role: r.role!, title: r.title, brief: `${r.body}\n\n## What the check found\n\n${text.slice(0, 20000)}`, routine: r.name },
+        (await coordinator(p))?.address);
+      return;
+    }
+    case "health": {
+      const { health } = await import("./health.ts");
+      process.exitCode = await health(rest[0] ? [project(rest[0]).dir] : registeredProjects());
+      return;
+    }
+    case "ls": {
+      const p = project(rest[0]);
+      const live = await liveTerminals(p);
+      const c = await coordinator(p);
+      console.log(`${p.name}: coordinator ${c ? `${c.address} (${c.status?.state ?? c.status ?? "?"})` : "not running"}`);
+      for (const t of listTasks(p).filter((t) => rest.includes("-a") || !["done", "dropped"].includes(t.state))) {
+        const term = t.terminal ? live[t.terminal] : null;
+        const st = term ? term.status?.state ?? term.status ?? term.state : "gone";
+        console.log(`${t.key.padEnd(7)} ${t.state.padEnd(9)} ${t.role.padEnd(15)} ${String(st).padEnd(8)} ${t.title}`);
+      }
+      return;
+    }
+    default:
+      console.log(`drover: one pi coordinator per project, agents in herdr-core.
+
+  drover up [folder]                 start the coordinator (or say where it runs)
+  drover say [folder] "text" [--from who]   message the coordinator (queued in inbox/)
+  drover ls [folder] [-a]            the coordinator and open tasks (-a: all)
+  drover spawn [folder] --role R --title T --brief "..." | --brief-file F [--repo X] [--of KEY]
+  drover tick                        run due routines (the drover-tick timer runs this every minute)
+  drover health [folder]             concerns about coordinators, agents, routines and the box ("OK" if none)
+  drover rotate [folder]             fresh coordinator session once idle (the drover-rotate timer, daily)
+
+Project: a folder with drover.json, AGENTS.md, memory/, tasks/, inbox/. See ${HOME}/drover/README.md.`);
+  }
+}
+
+main().catch((e) => {
+  console.error(`drover: ${e.message}`);
+  process.exit(1);
+});

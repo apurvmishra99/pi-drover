@@ -1,0 +1,8 @@
+[Unit]
+Description=drover: fresh coordinator sessions (daily, after the dream)
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/bin:/bin
+ExecStart=%h/drover/bin/drover rotate
+TimeoutStartSec=2400

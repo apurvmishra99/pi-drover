@@ -1,0 +1,496 @@
+// drover: shared code for the pi extension (coordinator) and the CLI.
+// Node APIs only, so it runs both inside pi and under bun.
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const HOME = os.homedir();
+export const PATH_ENV = [
+  `${HOME}/.local/bin`,
+  `${HOME}/.bun/bin`,
+  `${HOME}/.nvm/versions/node/v22.19.0/bin`,
+  process.env.PATH ?? "/usr/bin:/bin",
+].join(":");
+export const ENV = { ...process.env, PATH: PATH_ENV };
+export const REGISTRY = path.join(HOME, ".config", "drover", "projects.json");
+
+// ---------- project ----------
+
+export type Role = { cmd: string[]; about: string; readOnly?: boolean };
+export type Routine = { name: string; every: string; prompt: string }; // inline inbox routines in drover.json
+export type Project = {
+  dir: string;
+  name: string;
+  prefix: string;
+  repos: Record<string, string>;
+  worktrees: string;
+  branch: string; // e.g. "agent/{slug}-{key}"
+  maxWorkers: number;
+  minFreeGb: number;
+  coordinator: string[];
+  roles: Record<string, Role>;
+  routines: Routine[];
+  workerNotes: string;
+};
+
+const expand = (s: string) => s.replace(/^~(?=\/|$)/, HOME);
+
+export function loadProject(dir: string): Project {
+  dir = path.resolve(expand(dir));
+  const file = path.join(dir, "drover.json");
+  if (!fs.existsSync(file)) throw new Error(`no drover.json in ${dir}`);
+  const c = JSON.parse(fs.readFileSync(file, "utf8"));
+  return {
+    dir,
+    name: c.name,
+    prefix: c.prefix,
+    repos: Object.fromEntries(Object.entries(c.repos ?? {}).map(([k, v]) => [k, expand(String(v))])),
+    worktrees: expand(c.worktrees ?? `~/.worktrees/${c.name}`),
+    branch: c.branch ?? "agent/{slug}-{key}",
+    maxWorkers: c.maxWorkers ?? 0, // 0: no count limit, only the memory gate
+    minFreeGb: c.minFreeGb ?? 4,
+    coordinator: c.coordinator,
+    roles: c.roles ?? {},
+    routines: c.routines ?? [],
+    workerNotes: c.workerNotes ?? "",
+  };
+}
+
+export function findProject(start: string): Project | null {
+  let d = path.resolve(start);
+  for (;;) {
+    if (fs.existsSync(path.join(d, "drover.json"))) return loadProject(d);
+    const up = path.dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+
+export function registeredProjects(): string[] {
+  try {
+    return JSON.parse(fs.readFileSync(REGISTRY, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+export function register(dir: string) {
+  const all = new Set(registeredProjects());
+  all.add(path.resolve(dir));
+  fs.mkdirSync(path.dirname(REGISTRY), { recursive: true });
+  fs.writeFileSync(REGISTRY, JSON.stringify([...all], null, 2) + "\n");
+}
+
+// ---------- state (.drover/state.json, not in git) ----------
+
+type State = { next: number; routines: Record<string, number>; seen: Record<string, string>; coordinatorSession?: string; herdrLabels?: Record<string, string>; rotate?: { asked: number; ready?: number } };
+
+export function stateFile(p: Project) {
+  return path.join(p.dir, ".drover", "state.json");
+}
+
+export function readState(p: Project): State {
+  try {
+    return { next: 1, routines: {}, seen: {}, ...JSON.parse(fs.readFileSync(stateFile(p), "utf8")) };
+  } catch {
+    return { next: 1, routines: {}, seen: {} };
+  }
+}
+
+export function writeState(p: Project, s: State) {
+  fs.mkdirSync(path.dirname(stateFile(p)), { recursive: true });
+  const tmp = stateFile(p) + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 1) + "\n");
+  fs.renameSync(tmp, stateFile(p));
+}
+
+// The coordinator (pi) and `drover tick` both change state.json: a lock file keeps their read-modify-writes apart, so
+// two tasks never get the same key and neither drops the other's routine clocks or news marks.
+function withLock<T>(file: string, fn: () => T): T {
+  const lock = file + ".lock";
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const until = Date.now() + 10000;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, "wx"));
+      break;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 15000) fs.rmSync(lock, { force: true }); // left by a crash
+      } catch {}
+      if (Date.now() > until) throw new Error(`state is locked (${lock})`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+export function updateState(p: Project, fn: (s: State) => void): State {
+  return withLock(stateFile(p), () => {
+    const s = readState(p);
+    fn(s);
+    writeState(p, s);
+    return s;
+  });
+}
+
+// ---------- tasks (tasks/<KEY>.md: front matter, Brief, Log) ----------
+
+export type Task = {
+  key: string;
+  title: string;
+  role: string;
+  state: string; // working | needs-you | finished | done | dropped
+  repo?: string;
+  branch?: string;
+  worktree?: string;
+  terminal?: string;
+  of?: string; // the task a reviewer reviews
+  created: string;
+  file: string;
+  body: string;
+};
+
+const FIELDS = ["key", "title", "role", "state", "repo", "branch", "worktree", "terminal", "of", "created"] as const;
+
+export function taskFile(p: Project, key: string) {
+  return path.join(p.dir, "tasks", `${key}.md`);
+}
+
+export function readTask(p: Project, key: string): Task | null {
+  const file = taskFile(p, key.toUpperCase());
+  if (!fs.existsSync(file)) return null;
+  const text = fs.readFileSync(file, "utf8");
+  const m = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  const t: any = { file, body: m ? m[2] : text };
+  for (const line of (m ? m[1] : "").split("\n")) {
+    const i = line.indexOf(":");
+    if (i > 0) t[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return t as Task;
+}
+
+export function writeTask(t: Task) {
+  const head = FIELDS.filter((f) => (t as any)[f]).map((f) => `${f}: ${(t as any)[f]}`);
+  fs.mkdirSync(path.dirname(t.file), { recursive: true });
+  fs.writeFileSync(t.file, `---\n${head.join("\n")}\n---\n${t.body.replace(/^\n+/, "")}`);
+}
+
+export function logTask(t: Task, line: string) {
+  const stamp = new Date().toISOString().slice(5, 16).replace("T", " ");
+  t.body = t.body.replace(/\n*$/, "\n") + `- ${stamp}Z ${line}\n`;
+  writeTask(t);
+}
+
+export function listTasks(p: Project): Task[] {
+  const dir = path.join(p.dir, "tasks");
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".md"))
+    .map((f) => readTask(p, f.slice(0, -3)))
+    .filter((t): t is Task => !!t)
+    .sort((a, b) => Number(a.key.split("-")[1]) - Number(b.key.split("-")[1]));
+}
+
+export function slugify(s: string) {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40).replace(/-$/, "");
+}
+
+// ---------- hc ----------
+
+export function hc(args: string[], timeoutMs = 30000): Promise<any> {
+  return new Promise((resolve, reject) => {
+    execFile("hc", [args[0], "--json", ...args.slice(1)], { env: ENV, timeout: timeoutMs, maxBuffer: 32 << 20 }, (err, out, errOut) => {
+      if (err && !out) return reject(new Error((errOut || err.message).trim().split("\n").pop()));
+      try {
+        resolve(JSON.parse(out));
+      } catch {
+        resolve(out);
+      }
+    });
+  });
+}
+
+export async function liveTerminals(p: Project): Promise<Record<string, any>> {
+  const r = await hc(["ls"]);
+  const out: Record<string, any> = {};
+  for (const t of r.terminals ?? []) out[t.address] = t;
+  return out;
+}
+
+export function git(cwd: string, args: string[]) {
+  return execFileSync("git", ["-C", cwd, ...args], { env: ENV, encoding: "utf8", timeout: 120000 }).trim();
+}
+
+export function freeGb() {
+  const m = fs.readFileSync("/proc/meminfo", "utf8").match(/MemAvailable:\s+(\d+)/);
+  return m ? Number(m[1]) / 1024 / 1024 : os.freemem() / 2 ** 30;
+}
+
+// ---------- inbox (inbox/*.md, delivered to the coordinator, then moved to inbox/.done) ----------
+
+export function say(p: Project, text: string, from = "owner") {
+  const dir = path.join(p.dir, "inbox");
+  fs.mkdirSync(dir, { recursive: true });
+  const name = `${new Date().toISOString().replace(/[:.]/g, "")}-${slugify(from)}.md`;
+  const tmp = path.join(dir, `.${name}.tmp`);
+  fs.writeFileSync(tmp, `from: ${from}\n\n${text.trim()}\n`);
+  fs.renameSync(tmp, path.join(dir, name));
+  return name;
+}
+
+// ---------- routines ----------
+// routines/<name>.md: front matter `schedule:` (cron, UTC: "*/30 * * * *", "40 8 * * *", "0 3,7 * * 6,0") or
+// `at:` (once, "2026-11-27 17:05" UTC). What runs:
+//   role:            starts that agent with the body as its brief;
+//   check: <cmd>     (with a role) a script runs first, no model: exit non-zero or no output means nothing new, so no
+//                    agent starts; otherwise the agent starts with the script's output under the brief;
+//   run: <cmd>       (no role) only the script runs; anything it prints goes to the coordinator's inbox;
+//   neither          the body goes to the coordinator's inbox.
+// Scripts run in the project folder through `drover routine-run`, in their own herdr-core terminal, so a slow one
+// never holds up the minute timer. drover.json "routines" (name, every, prompt) are inbox routines too.
+
+export type RoutineFile = { name: string; schedule?: string; at?: string; role?: string; check?: string; run?: string; title: string; body: string; paused: boolean };
+
+export function loadRoutines(p: Project): RoutineFile[] {
+  const out: RoutineFile[] = p.routines.map((r) => ({ name: r.name, schedule: everyToCron(r.every), title: r.name, body: r.prompt, paused: false }));
+  const dir = path.join(p.dir, "routines");
+  if (!fs.existsSync(dir)) return out;
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
+    const text = fs.readFileSync(path.join(dir, f), "utf8");
+    const m = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+    if (!m) continue;
+    const fm: Record<string, string> = {};
+    for (const line of m[1].split("\n")) {
+      const i = line.indexOf(":");
+      if (i > 0) fm[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    }
+    out.push({ name: f.slice(0, -3), schedule: fm.schedule, at: fm.at, role: fm.role, check: fm.check, run: fm.run, title: fm.title ?? f.slice(0, -3), body: m[2].trim(), paused: fm.paused === "true" });
+  }
+  return out;
+}
+
+function everyToCron(every: string) {
+  const iv = every.match(/^(\d+)\s*(m|h)$/);
+  if (iv) return iv[2] === "m" ? `*/${iv[1]} * * * *` : `0 */${iv[1]} * * *`;
+  const daily = every.match(/^daily\s+(\d\d?):(\d\d)$/);
+  if (daily) return `${Number(daily[2])} ${Number(daily[1])} * * *`;
+  return every; // already cron
+}
+
+function field(spec: string, v: number, min: number, max: number): boolean {
+  return spec.split(",").some((part) => {
+    const [range, stepS] = part.split("/");
+    const step = stepS ? Number(stepS) : 1;
+    let [lo, hi] = range === "*" ? [min, max] : range.split("-").map(Number);
+    if (hi === undefined) hi = stepS ? max : lo;
+    return v >= lo && v <= hi && (v - lo) % step === 0;
+  });
+}
+
+export function cronMatches(cron: string, d: Date): boolean {
+  const [mi, h, dom, mon, dow] = cron.trim().split(/\s+/);
+  const wd = d.getUTCDay();
+  return (
+    field(mi, d.getUTCMinutes(), 0, 59) &&
+    field(h, d.getUTCHours(), 0, 23) &&
+    field(dom, d.getUTCDate(), 1, 31) &&
+    field(mon, d.getUTCMonth() + 1, 1, 12) &&
+    (field(dow, wd, 0, 7) || (wd === 0 && field(dow, 7, 0, 7)))
+  );
+}
+
+// Due now: the schedule matches this minute (or a minute missed since the last run, up to 10 minutes back).
+export function routineDue(r: RoutineFile, last: number | undefined, now = Date.now()): boolean {
+  if (r.paused) return false;
+  if (r.at) {
+    const t = Date.parse(r.at.replace(" ", "T") + ":00Z");
+    return !last && now >= t && now - t < 86400e3;
+  }
+  if (!r.schedule) return false;
+  const minute = Math.floor(now / 60e3) * 60e3;
+  for (let t = minute; t > minute - 10 * 60e3; t -= 60e3) {
+    if (last !== undefined && t <= last) break;
+    if (cronMatches(r.schedule, new Date(t))) return true;
+  }
+  return false;
+}
+
+// ---------- spawning (shared by the coordinator's drover_spawn and `drover spawn` / routines) ----------
+
+export type SpawnArgs = { role: string; title: string; brief: string; repo?: string; of?: string; routine?: string };
+
+export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Promise<Task> {
+  const role = p.roles[a.role];
+  if (!role) throw new Error(`no role "${a.role}" (roles: ${Object.keys(p.roles).join(", ")})`);
+  const live = listTasks(p).filter((t) => t.state === "working").length;
+  if (p.maxWorkers > 0 && live >= p.maxWorkers) throw new Error(`${live} agents are working (limit ${p.maxWorkers}); close or wait for one`);
+  const free = freeGb();
+  if (free < p.minFreeGb) throw new Error(`${free.toFixed(1)} GB free (need ${p.minFreeGb}); wait or stop an agent`);
+  const n = updateState(p, (s) => void s.next++).next - 1;
+  const key = `${p.prefix}-${n}`;
+  const t: Task = { key, title: a.title, role: a.role, state: "working", created: new Date().toISOString().slice(0, 16) + "Z", file: taskFile(p, key), body: "" };
+  if (a.routine) t.of = `routine:${a.routine}`;
+  let cwd = p.dir;
+  if (a.of) {
+    const base = readTask(p, a.of);
+    if (!base) throw new Error(`no task ${a.of}`);
+    cwd = base.worktree ?? p.dir;
+    Object.assign(t, { of: base.key, repo: base.repo, branch: base.branch, worktree: base.worktree });
+  } else if (a.repo) {
+    const repo = p.repos[a.repo];
+    if (!repo) throw new Error(`no repo "${a.repo}" (repos: ${Object.keys(p.repos).join(", ")})`);
+    const branch = p.branch.replace("{slug}", slugify(a.title)).replace("{key}", key);
+    const wt = path.join(p.worktrees, key);
+    git(repo, ["fetch", "-q", "origin", "main"]);
+    git(repo, ["worktree", "add", "-q", "-b", branch, wt, "origin/main"]);
+    cwd = wt;
+    Object.assign(t, { repo: a.repo, branch, worktree: wt });
+  }
+  t.body = `## Brief\n\n${a.brief.trim()}\n\n## Log\n`;
+  writeTask(t);
+  const prompt =
+    `You are the ${a.role} on task ${key} of project ${p.name}. Your brief is ${t.file}; read it first. ` +
+    `The project's rules are in ${p.dir}/AGENTS.md (the parts for agents apply to you). ` +
+    (t.branch && !role.readOnly ? `Work in ${cwd} on branch ${t.branch}; commit as you go. ` : `Work in ${cwd}. `) +
+    (role.readOnly ? "You are read-only: change nothing, report findings with a level (blocker, major, minor). " : "") +
+    `${p.workerNotes} When you are done, end with a short report: what you did, how you checked it, links, open questions.`;
+  let cmd = role.cmd.map((x) => (x === "{prompt}" ? prompt : x.replace(/^~(?=\/)/, HOME)));
+  // pi agents keep their sessions apart from the coordinator's (same folder otherwise: they would mix).
+  if (cmd[0] === "pi" && !cmd.includes("--no-session") && !cmd.includes("--session-dir"))
+    cmd = ["pi", "--session-dir", path.join(p.dir, ".drover", "sessions"), ...cmd.slice(1)];
+  // pi titles its terminal "π - <session name>" (else the folder): name it after the task, so the Herdr tab bar and
+  // agent list say what each agent is doing.
+  if (cmd[0] === "pi" && !cmd.includes("--name") && !cmd.includes("-n")) cmd = ["pi", "--name", `${key} ${a.title}`.slice(0, 60), ...cmd.slice(1)];
+  const argv = ["env", `PATH=${PATH_ENV}`, ...cmd];
+  try {
+    const r = await hc([
+      "run", "--bg", "--no-notify", "--outlive-parent", "--name", `${key.toLowerCase()}-${slugify(a.title)}`.slice(0, 32).replace(/-$/, ""), "--cwd", cwd,
+      ...(parent ? ["--parent", parent] : ["--no-parent"]),
+      "--label", `drover.project=${p.name}`, "--label", `drover.task=${key}`, "--label", `drover.role=${a.role}`,
+      ...herdrPlacement(p, t, a),
+      "--", ...argv,
+    ]);
+    t.terminal = r.address;
+  } catch (e: any) {
+    t.state = "dropped";
+    logTask(t, `failed to start: ${e.message}`);
+    throw e;
+  }
+  logTask(t, `started ${a.role} in ${t.terminal}${t.branch ? ` on ${t.branch}` : ""}`);
+  return t;
+}
+
+// Wake a task's agent with a message (PR comments, CI): typed into its terminal if it is still running; otherwise its
+// own pi session is resumed (so it remembers the work) in its worktree, or in a fresh one from origin/main on a new
+// branch if the worktree is gone. The task is working again, so its next finish is news for the coordinator.
+export async function wakeTask(p: Project, key: string, message: string): Promise<string> {
+  const t = readTask(p, key);
+  if (!t) throw new Error(`no task ${key}`);
+  const role = p.roles[t.role];
+  if (!role || role.readOnly || t.of?.startsWith("routine:")) throw new Error(`${key} is a ${t.role}${t.of ? ` (${t.of})` : ""}: it can't be woken`);
+  const live = await liveTerminals(p);
+  updateState(p, (s) => void delete s.seen[key]); // its next finish is news again
+  if (t.terminal && live[t.terminal]?.state === "live") {
+    await hc(["send", t.terminal, message], 120000);
+    t.state = "working";
+    logTask(t, `woken: ${message.split("\n")[0].slice(0, 120)}`);
+    return `sent to ${key} (${t.terminal})`;
+  }
+  const free = freeGb();
+  if (free < p.minFreeGb) throw new Error(`${free.toFixed(1)} GB free (need ${p.minFreeGb}); wait or stop an agent`);
+  let cwd = t.worktree && fs.existsSync(t.worktree) ? t.worktree : p.dir;
+  let fresh = "";
+  if (t.repo && t.worktree && !fs.existsSync(t.worktree) && p.repos[t.repo]) {
+    const repo = p.repos[t.repo];
+    git(repo, ["fetch", "-q", "origin", "main"]);
+    let branch = `${t.branch}-2`;
+    for (let i = 3; git(repo, ["branch", "--list", branch]).trim(); i++) branch = `${t.branch}-${i}`;
+    git(repo, ["worktree", "add", "-q", "-b", branch, t.worktree, "origin/main"]);
+    cwd = t.worktree;
+    fresh = `Your old worktree was gone: ${cwd} is a fresh one from origin/main on branch ${branch}. `;
+    t.branch = branch;
+  }
+  // its own session: the newest one whose first prompt says it is this task's agent
+  const dir = path.join(p.dir, ".drover", "sessions");
+  const mark = `on task ${key} of project ${p.name}.`;
+  const head = (f: string) => {
+    const fd = fs.openSync(f, "r");
+    try {
+      const b = Buffer.alloc(1 << 20); // the first prompt comes after the session header (about 90 KB in)
+      return b.toString("utf8", 0, fs.readSync(fd, b, 0, b.length, 0));
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  const session = fs.existsSync(dir)
+    ? fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => path.join(dir, f))
+        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs).find((f) => head(f).includes(mark))
+    : undefined;
+  const prompt = (session ? "" : `You are the ${t.role} on task ${key} of project ${p.name}. Your brief is ${t.file}; read it first. The project's rules are in ${p.dir}/AGENTS.md. `) +
+    `${fresh}${message}`;
+  let cmd = role.cmd.map((x) => (x === "{prompt}" ? prompt : x.replace(/^~(?=\/)/, HOME)));
+  if (cmd[0] !== "pi") throw new Error(`${key}'s role ${t.role} is not pi: wake it by hand`);
+  cmd = ["pi", "--session-dir", dir, "--name", `${key} ${t.title}`.slice(0, 60), ...(session ? ["--session", session] : []), ...cmd.slice(1)];
+  const a: SpawnArgs = { role: t.role, title: t.title, brief: "", of: t.of };
+  const r = await hc([
+    "run", "--bg", "--no-notify", "--outlive-parent", "--name", `${key.toLowerCase()}-${slugify(t.title)}`.slice(0, 32).replace(/-$/, ""), "--cwd", cwd,
+    "--no-parent", "--label", `drover.project=${p.name}`, "--label", `drover.task=${key}`, "--label", `drover.role=${t.role}`,
+    ...herdrPlacement(p, t, a), "--", "env", `PATH=${PATH_ENV}`, ...cmd,
+  ]);
+  t.terminal = r.address;
+  t.state = "working";
+  logTask(t, `woken in ${t.terminal}${session ? " (its own session)" : " (no session found: fresh)"}: ${message.split("\n")[0].slice(0, 120)}`);
+  return `woke ${key} in ${t.terminal}`;
+}
+
+// ---------- the coordinator ----------
+
+export async function findCoordinator(p: Project) {
+  const live = await liveTerminals(p);
+  return Object.values(live).find((t: any) => t.state === "live" && t.name === `${p.name}-coordinator`) as any;
+}
+
+// Start the coordinator: pi in the project folder, continuing its last session (`pi -c`), with the drover extension.
+export async function startCoordinator(p: Project, extension: string) {
+  // Resume the coordinator's own session (recorded by the extension), never "the newest session in this folder":
+  // agents run pi here too, and `pi -c` once resumed a routine's session instead.
+  const own = readState(p).coordinatorSession;
+  const session = own && fs.existsSync(own) ? ["--session", own] : [];
+  // The coordinator also loads pi-background: a command still running after 20 s moves to the background and reports
+  // back as a message, so the owner's conversation is never held by a wait loop.
+  const bg = path.join(path.dirname(extension), "background.ts");
+  const ho = path.join(path.dirname(extension), "handoff.ts"); // hands off to a fresh session at 450k
+  const argv = ["env", `PATH=${PATH_ENV}`, ...p.coordinator.map((x) => x.replace(/^~(?=\/)/, HOME)), ...session, "-e", extension, "-e", bg, "-e", ho];
+  const r = await hc([
+    "run", "--bg", "--keep", "--no-parent", "--name", `${p.name}-coordinator`, "--cwd", p.dir,
+    "--label", `drover.project=${p.name}`, "--label", "drover.role=coordinator", "--", ...argv,
+  ]);
+  // Keep it where the owner put it in the Herdr app (its space and tab labels), across restarts and rotations.
+  const herdr = readState(p).herdrLabels ?? {};
+  const labels = Object.entries(herdr).map(([k, v]) => `${k}=${v}`);
+  if (labels.length) await hc(["label", r.address, ...labels]).catch(() => {});
+  return r.address as string;
+}
+
+// Remember the coordinator's Herdr placement before it is replaced.
+export function rememberPlacement(p: Project, labels: Record<string, string> | undefined) {
+  const herdr = Object.fromEntries(Object.entries(labels ?? {}).filter(([k]) => k === "where" || k === "herdr.space" || k === "herdr.tab"));
+  if (Object.keys(herdr).length) updateState(p, (s) => void (s.herdrLabels = herdr));
+}
+
+// Where an agent shows in the Herdr app: the coordinator's space, a tab per task (a reviewer joins the tab of the task
+// it reviews; routine runs share one "routines" tab). A tab label the app hasn't seen makes it open that tab.
+function herdrPlacement(p: Project, t: Task, a: SpawnArgs): string[] {
+  const space = readState(p).herdrLabels?.["herdr.space"];
+  if (!space) return [];
+  const group = a.routine ? "routines" : (a.of && !a.routine ? readTask(p, a.of)?.key : undefined) ?? t.key;
+  const tab = `tbdrover${p.name}${group}`.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return ["--label", `herdr.space=${space}`, "--label", `herdr.tab=${tab}`, "--label", `where=${p.name} / ${group}`];
+}

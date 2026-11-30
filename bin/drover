@@ -1,0 +1,3 @@
+#!/bin/sh
+# drover CLI wrapper: bun runs the TypeScript directly.
+exec "$HOME/.bun/bin/bun" "$(dirname "$(readlink -f "$0")")/../src/cli.ts" "$@"

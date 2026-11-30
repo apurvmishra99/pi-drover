@@ -1,0 +1,140 @@
+{
+  "name": "myproject",
+  "prefix": "MP",
+  "repos": {
+    "app": "~/code/app"
+  },
+  "worktrees": "~/.worktrees/myproject",
+  "branch": "agent/{slug}-{key}",
+  "maxWorkers": 8,
+  "minFreeGb": 4,
+  "coordinator": [
+    "pi",
+    "-ne",
+    "-e",
+    "~/.pi/agent/extensions/herdr-agent-state.ts",
+    "-e",
+    "~/drover/deps/node_modules/pi-claude-bridge/src/index.ts",
+    "--model",
+    "claude-bridge/claude-opus-5-5"
+  ],
+  "roles": {
+    "builder": {
+      "about": "DeepSeek V4.1 Flash on pi through OpenCode Go: bounded, well-briefed changes",
+      "cmd": [
+        "pi",
+        "-ne",
+        "-e",
+        "~/.pi/agent/extensions/herdr-agent-state.ts",
+        "-e",
+        "~/.local/share/opencode-console/cli/pi-extension.js",
+        "--provider",
+        "opencode-go",
+        "--model",
+        "deepseek-v4.1-flash:high",
+        "{prompt}"
+      ]
+    },
+    "builder-opus": {
+      "about": "Opus 5.5: hard or delicate changes",
+      "cmd": [
+        "pi",
+        "-ne",
+        "-e",
+        "~/.pi/agent/extensions/herdr-agent-state.ts",
+        "-e",
+        "~/drover/deps/node_modules/pi-claude-bridge/src/index.ts",
+        "--model",
+        "claude-bridge/claude-opus-5-5",
+        "{prompt}"
+      ]
+    },
+    "builder-fable": {
+      "about": "Fable 5.2: architecture, migrations, cross-repo work, a second failure",
+      "cmd": [
+        "pi",
+        "-ne",
+        "-e",
+        "~/.pi/agent/extensions/herdr-agent-state.ts",
+        "-e",
+        "~/drover/deps/node_modules/pi-claude-bridge/src/index.ts",
+        "--model",
+        "claude-bridge/claude-fable-5-2",
+        "{prompt}"
+      ]
+    },
+    "runner": {
+      "about": "DeepSeek V4.1 Flash on pi through OpenCode Go: routine runs, watching deploys, light investigations",
+      "cmd": [
+        "pi",
+        "-ne",
+        "-e",
+        "~/.pi/agent/extensions/herdr-agent-state.ts",
+        "-e",
+        "~/.local/share/opencode-console/cli/pi-extension.js",
+        "--provider",
+        "opencode-go",
+        "--model",
+        "deepseek-v4.1-flash:high",
+        "{prompt}"
+      ]
+    },
+    "reviewer-astra": {
+      "about": "GPT-6.2 Astra (one shot, read tools only): plan challenges and diff reviews; its report is in the exit news",
+      "readOnly": true,
+      "cmd": [
+        "pi",
+        "-ne",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-6.2-astra:high",
+        "--tools",
+        "read,grep,find,ls,bash",
+        "--no-session",
+        "-p",
+        "{prompt}"
+      ]
+    },
+    "reviewer-fable": {
+      "about": "Fable 5.2 (one shot, read-only): design and taste review; its report is in the exit news",
+      "readOnly": true,
+      "cmd": [
+        "claude",
+        "-p",
+        "--model",
+        "claude-fable-5-2",
+        "--permission-mode",
+        "plan",
+        "{prompt}"
+      ]
+    },
+    "reviewer-gemini": {
+      "about": "Gemini 4 Neon (one shot, read tools only): third-family second opinion on high-stakes plans, tie-breaks, stuck bugs; its report is in the exit news",
+      "readOnly": true,
+      "cmd": [
+        "pi",
+        "-ne",
+        "-e",
+        "~/.local/share/opencode-console/cli/pi-extension.js",
+        "--provider",
+        "opencode",
+        "--model",
+        "gemini-4-neon:high",
+        "--tools",
+        "read,grep,find,ls,bash",
+        "--no-session",
+        "-p",
+        "{prompt}"
+      ]
+    }
+  },
+  "routines": [
+    {
+      "name": "heartbeat",
+      "every": "1h",
+      "prompt": "Heartbeat: check open tasks (drover_tasks), act on anything finished or stuck, and tell the owner only what needs him."
+    }
+  ],
+  "workerNotes": "Never push to main. No test rigs or downloaded tools. Stop any dev server you started."
+}

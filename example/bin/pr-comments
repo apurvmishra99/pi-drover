@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""routines/pr-comments.md: no model. Wakes a PR's builder the minute anyone comments on one of our PRs, merged or open.
+
+GitHub sends the owner a notification for every comment and review on a PR he authored (all our agents' PRs are his).
+Each minute: list notifications updated since the last run (`gh api notifications`, read-only: nothing is marked
+read, so his own GitHub inbox is untouched), keep PRs he authored in the repos you list, fetch their comments,
+inline comments and reviews newer than the last run, drop our own and the bots' fixed notes, and send them, one
+message per PR, to the builder that made it (`drover wake <task from the branch, …-R-<n>>`: typed into its terminal,
+or its own session resumed), or to the coordinator for a PR with no drover task. Comment ids are remembered, so a comment is sent
+once; the time only advances after every message was queued, so a failed run retries.
+
+It also wakes a builder when a check on its open PR fails (failed_ci).
+
+State: scratch/pr-comments.json {"since": ISO time, "sent": [comment ids], "ignore": ["owner/repo#num", ...]}.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+STATE = "scratch/pr-comments.json"
+REPOS = set(os.environ.get("PR_COMMENTS_REPOS", "").split())  # "owner/name owner/name"
+OURS = os.environ.get("PR_COMMENTS_LOGIN", "")  # the GitHub login the agents push as
+# task keys in branch names, from the project's drover.json prefix (e.g. AB-42)
+KEY = re.compile(re.escape(json.load(open("drover.json"))["prefix"]) + r"-\d+")
+ENV = dict(os.environ, PATH=os.path.expanduser("~/.local/bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"))
+# the bots' fixed notes (as bin/check-pr-followup had them), matched on exact wording
+NOISE = re.compile(r"no issues found|usage limits have been reached|^### .*deploy preview for|^<h3>bugbot needs on-demand"
+                   r"|\"has_any_findings\":false|^\[vc\]:|^## graphql schema changes detected|^✅ \*\*resolved\*\*"
+                   r"|codex-pull-request-review-summary", re.I)  # Codex's status table; its points come inline
+
+
+def gh(path):
+    for attempt in range(3):  # GitHub sometimes cuts a reply short (30 Nov: "unexpected end of JSON input")
+        out = subprocess.run(["gh", "api", "--paginate", "--slurp", path], capture_output=True, text=True, env=ENV,
+                             timeout=120)
+        if out.returncode == 0:
+            break
+        time.sleep(10)
+    if out.returncode:
+        raise RuntimeError(f"gh api {path}: {out.stderr.strip()[:200]}")
+    pages = json.loads(out.stdout)
+    return [x for page in pages for x in (page if isinstance(page, list) else [page])]
+
+
+# what a woken builder does (after Codex's gh-address-comments: assess each point, fix what holds, answer the rest)
+HOW = """For each point: is it real, and does it happen in ordinary use? Fix what holds with the smallest change (only the
+files you change get local checks; CI runs the rest), and answer every point in one line on its thread (fixed in
+<sha>, or why not). The PR is {status}: if it is merged, check the point against origin/main and put any fix in a new
+small PR from origin/main. Reply only to bots: a PERSON's comment gets no reply from you; say what it asks in your
+report. Then end with your usual short report, or, if nothing needed changing and you only replied, a last line QUIET.
+Don't merge."""
+
+
+# A branch whose work moved to a newer task (e.g. resumed under a new key) wakes that task: {"AB-17": "AB-42"}.
+HANDED_OVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scratch", "pr-owner.json")
+
+
+def wake(key, text):
+    """True if the task's own agent took the message (drover wake: typed in, or its session resumed)."""
+    if os.path.exists(HANDED_OVER):
+        key = json.load(open(HANDED_OVER)).get(key, key)
+    r = subprocess.run(["drover", "wake", key, text], capture_output=True, text=True, env=ENV, timeout=180)
+    if r.returncode:
+        print(f"wake {key}: {(r.stderr or r.stdout).strip()[:200]}")
+    return r.returncode == 0
+
+
+CI_HOW = """Find why each failed (`gh run view <run id> --log-failed`, from the link) and fix it at the root with the
+smallest change; check only what you changed, push, and watch the rerun in the background. A failure that is not
+from your change (flaky, main broken, infra) is not yours to fix: rerun it once (`gh run rerun <run id> --failed`)
+and say so in your report. Don't merge. End with your usual short report."""
+
+
+def failed_ci(since, sent, state):
+    """Wake a drover builder when a check on its open PR fails (after Codex's gh-fix-ci)."""
+    for repo in sorted(REPOS):
+        for attempt in range(3):  # GitHub's GraphQL answers an occasional 504 (29 Nov: four in an hour)
+            out = subprocess.run(["gh", "pr", "list", "-R", repo, "--author", OURS, "--state", "open", "--limit", "200",
+                                  "--json", "number,headRefName,headRefOid,title"],
+                                 capture_output=True, text=True, env=ENV, timeout=120)
+            if out.returncode == 0 or "HTTP 5" not in out.stderr:
+                break
+            time.sleep(10)
+        if out.returncode:
+            raise RuntimeError(f"gh pr list {repo}: {out.stderr.strip()[:200]}")
+        for pr in json.loads(out.stdout):
+            m = KEY.search(pr["headRefName"])
+            if not m:
+                continue
+            # one PR at a time: a big repo's whole check rollup in one query can time out
+            chk = subprocess.run(["gh", "pr", "checks", str(pr["number"]), "-R", repo, "--json",
+                                  "name,state,completedAt,link"], capture_output=True, text=True, env=ENV, timeout=60)
+            if chk.returncode not in (0, 1, 8):  # 1: some failed, 8: some pending
+                raise RuntimeError(f"gh pr checks {repo}#{pr['number']}: {chk.stderr.strip()[:200]}")
+            bad = []
+            for c in json.loads(chk.stdout or "[]"):
+                cid = f"ci:{repo}#{pr['number']}:{pr['headRefOid'][:12]}:{c['name']}"
+                if c["state"] in ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE") and c.get("completedAt") \
+                        and not c["completedAt"].startswith("0001") and iso(c["completedAt"]) >= since and cid not in sent:
+                    bad.append((cid, c["name"], c.get("link") or ""))
+            if not bad:
+                continue
+            text = (f"CI failed on your PR {repo.split('/')[1]} #{pr['number']} ({pr['title']}) at "
+                    f"{pr['headRefOid'][:10]}:\n" + "\n".join(f"- {n}: {u}" for _, n, u in bad) + "\n\n" + CI_HOW)
+            if not wake(m.group(0), text):
+                subprocess.run(["drover", "say", text.replace("your PR", "PR", 1)], check=True, env=ENV, timeout=60)
+            sent.update(cid for cid, _, _ in bad)
+            state["sent"] = sorted(sent)[-5000:]
+            json.dump(state, open(STATE, "w"), indent=1)
+
+
+def iso(t):
+    return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+
+def main():
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    since = iso(state["since"]) if "since" in state else now - datetime.timedelta(minutes=10)
+    sent = set(state.get("sent", []))
+    look = (since - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")  # overlap; ids dedupe
+    prs = {}
+    for n in gh(f"notifications?all=true&since={look}"):
+        if n["subject"]["type"] == "PullRequest" and n["repository"]["full_name"] in REPOS and n["subject"].get("url"):
+            prs[n["subject"]["url"]] = n["repository"]["full_name"]
+    for url, repo in sorted(prs.items()):
+        num = url.rsplit("/", 1)[1]
+        if f"{repo}#{num}" in state.get("ignore", []):  # PRs the owner said not to follow
+            continue
+        pr = gh(f"repos/{repo}/pulls/{num}")[0]
+        if pr["user"]["login"] != OURS:
+            continue
+        items = []
+        for c in gh(f"repos/{repo}/issues/{num}/comments?since={look}"):
+            items.append((c["id"], c["user"]["login"], c["created_at"], "", c["body"] or "", c["html_url"]))
+        for c in gh(f"repos/{repo}/pulls/{num}/comments?since={look}"):
+            where = f'{c["path"]}:{c.get("line") or c.get("original_line") or ""} '
+            items.append((c["id"], c["user"]["login"], c["created_at"], where, c["body"] or "", c["html_url"]))
+        for r in gh(f"repos/{repo}/pulls/{num}/reviews"):
+            if r.get("submitted_at") and iso(r["submitted_at"]) >= iso(look) and (r["body"] or r["state"] != "COMMENTED"):
+                items.append((r["id"], r["user"]["login"], r["submitted_at"], f'review {r["state"]} ', r["body"] or "",
+                              r["html_url"]))
+        new = [i for i in items if str(i[0]) not in sent and i[1] != OURS and not NOISE.search(i[4].strip())]
+        sent.update(str(i[0]) for i in items if NOISE.search(i[4].strip()))
+        if not new:
+            continue
+        m = KEY.search(pr["head"]["ref"])
+        status = "merged" if pr.get("merged_at") else pr["state"]
+        lines = [f"New comments on your PR {repo.split('/')[1]} #{num} ({status}): {pr['title']}"]
+        for cid, who, at, where, body, link in sorted(new, key=lambda i: i[2]):
+            person = "" if who.endswith("[bot]") else "PERSON "
+            lines.append(f"- {person}{who} {at[11:16]}Z {where}{link}\n  {re.sub(r"<!--.*?-->", "", body, flags=re.S).strip()[:1500]}")
+        if m and wake(m.group(0), "\n".join(lines) + "\n\n" + HOW.format(status=status)):
+            pass
+        else:  # not a drover task's PR (another bot, by hand), or its task can't be woken: the coordinator decides
+            subprocess.run(["drover", "say", "\n".join(lines).replace("your PR", "PR", 1)], check=True, env=ENV, timeout=60)
+        sent.update(str(i[0]) for i in new)
+        state["sent"] = sorted(sent)[-5000:]
+        json.dump(state, open(STATE, "w"), indent=1)
+    failed_ci(since, sent, state)
+    state["since"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    state["sent"] = sorted(sent)[-5000:]
+    json.dump(state, open(STATE, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print(f"pr-comments failed: {e}")
+        sys.exit(1)

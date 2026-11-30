@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""routines/notion-comments.md: no model. Sends the coordinator new comments on the owner's action-center page.
+
+Reads scratch/action-center.json ({"page": <page id>, "seen": [comment ids]}), lists comments on the page and on its
+blocks (two levels), and for each comment not by our Notion bot and not yet seen, runs `drover say` with the comment,
+who wrote it and the text of the block it is on. A comment is marked seen only after its message was queued, so a
+failed run retries. A Notion failure prints a line and exits non-zero (drover logs it); nothing is marked seen.
+"""
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+import os
+import subprocess
+import sys
+
+STATE = "scratch/action-center.json"
+ENV = dict(os.environ, PATH=os.path.expanduser("~/.local/bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"))
+
+
+def notion(path, tries=3):
+    for i in range(tries):  # Notion sometimes answers with an empty body: retry before failing the run
+        try:
+            return _notion(path)
+        except (json.JSONDecodeError, subprocess.TimeoutExpired):
+            if i == tries - 1:
+                raise
+            time.sleep(5)
+
+
+def _notion(path):
+    out = subprocess.run(
+        ["composio", "proxy", f"https://api.notion.com/v1/{path}", "--toolkit", "notion", "-X", "GET",
+         "-H", "Notion-Version: 2022-06-28"],
+        capture_output=True, text=True, env=ENV, timeout=60,
+    )
+    data = json.loads(out.stdout)
+    if data.get("object") == "error":
+        raise RuntimeError(f"{path}: {data.get('message')}")
+    return data
+
+
+def listed(path):
+    cursor, sep = None, "&" if "?" in path else "?"
+    while True:
+        data = notion(path + (f"{sep}page_size=100&start_cursor={cursor}" if cursor else f"{sep}page_size=100"))
+        yield from data["results"]
+        if not data.get("has_more"):
+            return
+        cursor = data["next_cursor"]
+
+
+def text(rich):
+    return "".join(r.get("plain_text", "") for r in rich)
+
+
+def blocks(parent, depth):
+    for b in listed(f"blocks/{parent}/children"):
+        yield b
+        if depth > 1 and b.get("has_children"):
+            yield from blocks(b["id"], depth - 1)
+
+
+def main():
+    state = json.load(open(STATE))
+    seen, page = set(state.get("seen", [])), state["page"]
+    bot = notion("users/me")["id"]
+    targets = [(page, "the page itself")]
+    for b in blocks(page, 2):
+        body = b.get(b["type"], {})
+        targets.append((b["id"], text(body.get("rich_text", [])) or b["type"]))
+    names = {}
+    with ThreadPoolExecutor(8) as pool:  # about 1.5 s a call: eight at once keeps a 100-block page under 30 s
+        found = list(pool.map(lambda t: (t[1], list(listed(f"comments?block_id={t[0]}"))), targets))
+    for label, comments in found:
+        for c in comments:
+            who = c["created_by"]["id"]
+            if c["id"] in seen or who == bot:
+                continue
+            if who not in names:
+                try:
+                    names[who] = notion(f"users/{who}").get("name") or who
+                except Exception:
+                    names[who] = who
+            msg = (f"Notion comment on the action center (comment {c['id']}, discussion {c['discussion_id']}) "
+                   f"from {names[who]} at {c['created_time']}, on: \"{label[:200]}\"\n\n{text(c['rich_text'])}")
+            subprocess.run(["drover", "say", msg], check=True, env=ENV, timeout=60)
+            seen.add(c["id"])
+            state["seen"] = sorted(seen)
+            json.dump(state, open(STATE, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print(f"notion-comments failed: {e}")
+        sys.exit(1)
