@@ -33,6 +33,7 @@ async function main() {
       const from = rest.includes("--from") ? rest.splice(rest.indexOf("--from"), 2)[1] : "owner";
       const hasFolder = rest.length > 0 && fs.existsSync(path.join(rest[0], "drover.json"));
       const p = project(hasFolder ? rest.shift() : undefined);
+      if (rest.length === 1 && /^-(h|-help)$/.test(rest[0])) return console.log('usage: drover say [folder] "message" [--from who]');
       const msg = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
       return console.log(`queued for ${p.name}: ${say(p, msg, from)}`);
     }
