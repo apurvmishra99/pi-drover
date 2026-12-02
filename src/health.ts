@@ -2,7 +2,7 @@
 // per concern ("OK" when none); exit 1 when there is a concern. Used by the owner's monitoring.
 import fs from "node:fs";
 import path from "node:path";
-import { cronMatches, findCoordinator, freeGb, listTasks, liveTerminals, loadProject, loadRoutines, readState, registeredProjects } from "./lib.ts";
+import { cronMatches, findCoordinator, freeGb, lastLog, listTasks, liveTerminals, loadProject, loadRoutines, quietLimit, readState, registeredProjects } from "./lib.ts";
 
 export async function health(dirs: string[]) {
   const issues: string[] = [];
@@ -14,16 +14,16 @@ export async function health(dirs: string[]) {
     const st = (t: any) => (t ? (typeof t.status === "string" ? t.status : t.status?.state) : undefined);
     if (!c) issues.push(`${p.name}: coordinator not running`);
     else if (c.agent !== "pi") issues.push(`${p.name}: coordinator terminal runs ${c.agent}, not pi`);
+    // a running pi keeps the drover code it started with
+    const src = path.dirname(new URL(import.meta.url).pathname);
+    const code = Math.max(...["extension.ts", "lib.ts", "background.ts", "handoff.ts"].map((f) => fs.statSync(path.join(src, f)).mtimeMs));
+    if (c && readState(p).coordinatorSince! < code) issues.push(`${p.name}: coordinator runs older drover code (drover restart when it is idle)`);
     const s = readState(p);
     if (s.coordinatorSession && fs.existsSync(s.coordinatorSession)) {
       const mb = fs.statSync(s.coordinatorSession).size / 2 ** 20;
       if (mb > 60) issues.push(`${p.name}: coordinator session is ${mb.toFixed(0)} MB (rotate)`);
     }
     const tasks = listTasks(p);
-    const lastLog = (t: any) => {
-      const m = [...t.body.matchAll(/^- (\d\d)-(\d\d) (\d\d):(\d\d)Z/gm)].pop();
-      return m ? Date.UTC(new Date().getUTCFullYear(), Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4])) : 0;
-    };
     for (const t of tasks) {
       const term = t.terminal ? live[t.terminal] : undefined;
       const age = (now - lastLog(t)) / 60e3;
@@ -31,7 +31,7 @@ export async function health(dirs: string[]) {
       if (t.state === "working" && st(term) === "blocked") issues.push(`${p.name}: ${t.key} is blocked on its screen`);
       if (t.state === "needs-you" && age > 15) issues.push(`${p.name}: ${t.key} needs attention for ${age.toFixed(0)} min`);
       if (t.state === "finished" && age > 30) issues.push(`${p.name}: ${t.key} finished ${age.toFixed(0)} min ago and is unread/unclosed`);
-      if (t.state === "working" && age > 180) issues.push(`${p.name}: ${t.key} (${t.role}) has had no log line for ${(age / 60).toFixed(1)} h`);
+      if (t.state === "working" && age > quietLimit(p, t)) issues.push(`${p.name}: ${t.key} (${t.role}) has had no log line for ${age.toFixed(0)} min`);
     }
     for (const r of loadRoutines(p)) {
       if (r.paused || !r.schedule) continue;

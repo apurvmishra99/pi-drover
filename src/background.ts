@@ -77,15 +77,18 @@ export default function background(pi: ExtensionAPI) {
       const exitF = path.join(dir, `${id}.exit`);
       const done = path.join(dir, `${id}.reported`);
       if (fs.existsSync(done)) continue;
+      // within the grace period the wrapper still owns the job: it reports a finish inline, else moves it to the background
+      const start = Number(read(path.join(dir, `${id}.start`)) || 0);
+      if (Date.now() / 1000 - start < GRACE_S + 2) continue;
       let exit = read(exitF).trim();
       if (!exit) {
         if (alive(id)) continue;
-        exit = "lost"; // died without an exit code (killed, OOM, reboot)
+        exit = read(exitF).trim() || "lost"; // died without an exit code (killed, OOM, reboot); read again: it may have just ended
       }
       fs.writeFileSync(done, "");
       // a job that ended cleanly and printed nothing needs no wake-up
       if (exit === "0" && !tailOf(id, 1).trim()) continue;
-      const secs = Math.round(Date.now() / 1000 - Number(read(path.join(dir, `${id}.start`)) || 0));
+      const secs = Math.round(Date.now() / 1000 - start);
       const mins = secs >= 120 ? `${Math.round(secs / 60)} min` : `${secs} s`;
       const verdict = exit === "0" ? "finished OK" : exit === "124" ? "TIMED OUT (deadline)" : exit === "lost" ? "was LOST (no exit code)" : `FAILED (exit ${exit})`;
       const out = tailOf(id, 20).slice(-2000);

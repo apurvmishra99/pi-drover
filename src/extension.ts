@@ -1,5 +1,5 @@
 // drover pi extension: turns one pi session into a project's coordinator.
-// Tools: drover_spawn, drover_tell, drover_peek, drover_tasks, drover_close.
+// Tools: drover_spawn, drover_tell, drover_peek, drover_tasks, drover_close, drover_worktree, drover_at.
 // News from workers (finished a turn, blocked, exited) comes from polling `hc ls` and arrives as messages, never typed
 // into a terminal. Messages for the coordinator (you through a chat relay, routines, `drover say`) arrive through inbox/.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -12,14 +12,21 @@ import {
   type Task,
   findProject,
   git,
+  giveWorktree,
   hc,
+  lastLog,
+  lastReply,
   listTasks,
   liveTerminals,
   loadProject,
   logTask,
+  quietLimit,
+  readState,
   readTask,
   say,
+  slugify,
   spawnTask,
+  taskSession,
   updateState,
   writeTask,
 } from "./lib.ts";
@@ -48,20 +55,22 @@ export default function drover(pi: ExtensionAPI) {
 
   // Finished-turn news is batched: one message after a minute without new news (at most three minutes), so a burst of
   // agents finishing wakes the coordinator once. Blocked agents and the inbox are never held back.
-  let queued: string[] = [];
+  let queued: { key: string; text: string }[] = [];
   let flushAt = 0;
   let firstQueued = 0;
-  const queueNews = (content: string) => {
-    queued.push(content);
+  const queueNews = (key: string, text: string) => {
+    queued.push({ key, text });
     const now = Date.now();
     if (!firstQueued) firstQueued = now;
     flushAt = Math.min(now + 60e3, firstQueued + 180e3);
   };
   const flushNews = () => {
     if (!queued.length || Date.now() < flushAt) return;
-    const batch = queued;
+    // a task the coordinator closed while its news waited (it read the agent another way) is not news any more
+    const batch = queued.filter((n) => !closing.has(n.key) && OPEN.has(readTask(p!, n.key)?.state ?? "")).map((n) => n.text);
     queued = [];
     firstQueued = 0;
+    if (!batch.length) return;
     post("drover-news", batch.length === 1 ? batch[0] : `${batch.length} updates:\n\n${batch.join("\n\n---\n\n")}`);
   };
 
@@ -108,7 +117,11 @@ export default function drover(pi: ExtensionAPI) {
     await new Promise((r) => setTimeout(r, 2500)); // let the screen settle
     // closed meanwhile (drover_close kills the terminal, which this poll sees as an exit): leave it closed
     if (closing.has(key) || !OPEN.has(readTask(p!, key)?.state ?? "")) return refreshStatus();
-    const screen = await tail(terminal);
+    // a pi agent's report is its last message in its session; the pane can show older output (scrolled, mid-redraw)
+    const cmd = p!.roles[t.role]?.cmd ?? [];
+    const session = state === "finished" && cmd[0] === "pi" && !cmd.includes("--no-session") ? taskSession(p!, t) : undefined;
+    const said = session ? lastReply(session) : "";
+    const screen = said || (await tail(terminal));
     // A routine run that found nothing ends with a line "QUIET": close it here; the coordinator never wakes for it.
     // A woken builder that only replied (nothing to fix) ends the same way.
     if (state === "finished" && /^\s*QUIET\b/m.test(screen.split("\n").slice(-15).join("\n"))) {
@@ -121,22 +134,24 @@ export default function drover(pi: ExtensionAPI) {
     // keep the report: the terminal goes when the task is closed (drover issue 3)
     t.body = t.body.replace(/\n*$/, "\n") + `\n### Report (${new Date().toISOString().slice(5, 16).replace("T", " ")}Z, ${what})\n\n\`\`\`\n${screen}\n\`\`\`\n`;
     writeTask(t);
-    const news = `${key} (${t.role}: ${t.title}) ${what}.\nIts screen, last lines (also saved in ${t.file}):\n\n${screen}`;
+    const news = `${key} (${t.role}: ${t.title}) ${what}.\n${said ? "Its last message" : "Its screen, last lines"} (also saved in ${t.file}):\n\n${screen}`;
     if (state === "needs-you") post("drover-news", news, { key, state });
-    else queueNews(news);
+    else queueNews(key, news);
     refreshStatus();
   }
 
   // hc events carries facts (created, finished) but not agent status, so status comes from `hc ls` every 5 s.
   let first = true;
   async function poll() {
+    // tasks before terminals: a task started between the two reads would otherwise look exited
+    const tasks = listTasks(p!).filter((t) => OPEN.has(t.state) && t.terminal);
     let live: Record<string, any>;
     try {
       live = await liveTerminals(p!);
     } catch {
       return; // hc restarting: next round
     }
-    for (const t of listTasks(p!).filter((t) => OPEN.has(t.state) && t.terminal)) {
+    for (const t of tasks) {
       const term = live[t.terminal!];
       keyOf[t.terminal!] = t.key;
       const now = !term || term.state !== "live" ? "exited" : typeof term.status === "string" ? term.status : term.status?.state;
@@ -145,6 +160,15 @@ export default function drover(pi: ExtensionAPI) {
       await onStatus(t.terminal!, now, term?.exit_code != null ? `code ${term.exit_code}` : undefined);
     }
     first = false;
+    // an agent working far longer than its role takes may be hung: news once per working stretch (keyed by its last log line)
+    for (const t of listTasks(p!).filter((t) => t.state === "working")) {
+      const since = lastLog(t);
+      const min = (Date.now() - since) / 60e3;
+      const mark = `${t.key}:quiet`;
+      if (!since || min < quietLimit(p!, t) || readState(p!).seen[mark] === String(since)) continue;
+      updateState(p!, (s) => void (s.seen[mark] = String(since)));
+      queueNews(t.key, `${t.key} (${t.role}: ${t.title}) has been working for ${Math.round(min)} min with no news (its role's limit is ${quietLimit(p!, t)} min): peek at it, nudge it or start it again.`);
+    }
   }
 
   // ---------- inbox ----------
@@ -183,6 +207,7 @@ export default function drover(pi: ExtensionAPI) {
     pi.setSessionName(`${p.name} coordinator`);
     const own = ctx.sessionManager?.getSessionFile?.();
     if (own) updateState(p, (s) => void (s.coordinatorSession = own)); // `drover up` resumes exactly this session
+    updateState(p, (s) => void (s.coordinatorSince = Math.round(Date.now() - process.uptime() * 1000))); // code loaded then: drover health
     timers.push(setInterval(() => void poll(), 5000), setInterval(drainInbox, 4000), setInterval(flushNews, 5000), setInterval(refreshStatus, 15000));
     void poll();
     refreshStatus();
@@ -191,6 +216,16 @@ export default function drover(pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     timers.forEach((t) => clearInterval(t));
     timers = [];
+    // batched news would die with this session (restart, rotation, handoff): the next one gets it through the inbox
+    for (const n of queued) if (OPEN.has(readTask(p, n.key)?.state ?? "")) say(p, n.text, "drover news (held over a session change)");
+    queued = [];
+  });
+
+  // Every message (typed, inbox, news, background) starts with its UTC time, so a time written down is copied, not
+  // guessed. Slash commands are left alone: a prefix would stop them expanding.
+  pi.on("input", async (e) => {
+    if (e.text.startsWith("/")) return { action: "continue" };
+    return { action: "transform", text: `[${new Date().toISOString().slice(5, 16).replace("T", " ")}Z] ${e.text}` };
   });
 
   pi.on("before_agent_start", async (event) => {
@@ -201,9 +236,9 @@ export default function drover(pi: ExtensionAPI) {
         event.systemPrompt +
         `\n\n# Drover: you coordinate project "${p.name}"\n` +
         `You are the one agent the owner talks to. You keep this session for the whole project. Agents do the work:\n` +
-        `start one with drover_spawn, steer it with drover_tell, look at it with drover_peek, list work with drover_tasks and close a task with drover_close. ` +
-        `Messages starting [drover news] are about agents (finished a turn, blocked, exited; finished ones arrive batched, quiet routine runs are closed without telling you); [drover inbox] messages come from the owner (Slack, the CLI) or a routine, as their first line says. Act on both.\n` +
-        `Roles:\n${roles}\nRepos: ${repos || "none"} (drover_spawn with a repo makes a fresh worktree and branch from origin/main).\n` +
+        `start one with drover_spawn, steer it with drover_tell, look at it with drover_peek, list work with drover_tasks and close a task with drover_close. To come back to something at a set time, drover_at. ` +
+        `Messages starting [drover news] are about agents (finished a turn, blocked, exited; finished ones arrive batched, quiet routine runs are closed without telling you); [drover inbox] messages come from the owner (Slack, the CLI) or a routine, as their first line says. Act on both. Each message starts with the UTC time it arrived ([MM-DD HH:MMZ]): copy it when you write down when something was said.\n` +
+        `Roles:\n${roles}\nRepos: ${repos || "none"} (drover_spawn with a repo makes a fresh worktree and branch from origin/main; drover_worktree gives a running task one).\n` +
         `Tasks are files in tasks/<KEY>.md (brief and log); the rules are in AGENTS.md and memory/.`,
     };
   });
@@ -319,6 +354,42 @@ export default function drover(pi: ExtensionAPI) {
       logTask(t, `${a.outcome}${a.note ? `: ${a.note}` : ""}`);
       refreshStatus();
       return text(`${t.key} ${a.outcome}.${wt}`);
+    },
+  });
+
+  pi.registerTool({
+    name: "drover_worktree",
+    label: "Give worktree",
+    description:
+      "Give a task started without a repo its own new worktree and branch from origin/main, and tell its agent. Use it instead of pointing the agent at another task's folder.",
+    parameters: Type.Object({ task: Type.String(), repo: Type.String({ description: `One of: ${Object.keys(p.repos).join(", ")}` }) }),
+    async execute(_id, a) {
+      try {
+        return text(await giveWorktree(p, a.task, a.repo));
+      } catch (e: any) {
+        return text(`No worktree: ${e.message}`);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "drover_at",
+    label: "Wake me at",
+    description:
+      "Wake yourself at a set time (UTC) with this text, as an inbox message; use it instead of waiting for a heartbeat. when: HH:MM (the next one) or YYYY-MM-DD HH:MM.",
+    parameters: Type.Object({ when: Type.String(), text: Type.String() }),
+    async execute(_id, a) {
+      const short = /^\d\d?:\d\d$/.test(a.when.trim());
+      let at = short ? `${new Date().toISOString().slice(0, 10)} ${a.when.trim().padStart(5, "0")}` : a.when.trim();
+      let t = Date.parse(at.replace(" ", "T") + ":00Z");
+      if (!/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(at) || isNaN(t)) return text("Not set: when is HH:MM or YYYY-MM-DD HH:MM (UTC).");
+      if (short && t + 60e3 <= Date.now()) at = new Date((t += 86400e3)).toISOString().slice(0, 16).replace("T", " ");
+      if (t + 60e3 <= Date.now()) return text(`Not set: ${at}Z has passed.`);
+      // an at: routine with no role or script: drover tick puts its body in the inbox at that minute, then removes it
+      const name = `at-${at.replace(/\D/g, "")}-${slugify(a.text).slice(0, 30)}`.replace(/-$/, "");
+      fs.mkdirSync(path.join(p.dir, "routines"), { recursive: true });
+      fs.writeFileSync(path.join(p.dir, "routines", `${name}.md`), `---\nat: ${at}\n---\n${a.text.trim()}\n`);
+      return text(`Set: at ${at}Z you get "${a.text.split("\n")[0].slice(0, 80)}" (routines/${name}.md; delete it to cancel).`);
     },
   });
 

@@ -82,6 +82,7 @@
     "reviewer-astra": {
       "about": "GPT-6.2 Astra (one shot, read tools only): plan challenges and diff reviews; its report is in the exit news",
       "readOnly": true,
+      "quietMin": 45,
       "cmd": [
         "pi",
         "-ne",
@@ -99,6 +100,7 @@
     "reviewer-fable": {
       "about": "Fable 5.2 (one shot, read-only): design and taste review; its report is in the exit news",
       "readOnly": true,
+      "quietMin": 45,
       "cmd": [
         "claude",
         "-p",
@@ -112,6 +114,7 @@
     "reviewer-gemini": {
       "about": "Gemini 4 Neon (one shot, read tools only): third-family second opinion on high-stakes plans, tie-breaks, stuck bugs; its report is in the exit news",
       "readOnly": true,
+      "quietMin": 45,
       "cmd": [
         "pi",
         "-ne",

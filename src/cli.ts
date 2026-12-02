@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, findCoordinator, rememberPlacement, findProject, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
+import { HOME, findCoordinator, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
 
 const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
@@ -28,14 +28,34 @@ async function main() {
       if (c) return console.log(`${p.name} coordinator is running in ${c.address}`);
       return console.log(`${p.name} coordinator started in ${await startCoordinator(p, EXT)}`);
     }
+    case "restart": {
+      // Load updated drover code: a running pi keeps the code it started with. Only when idle (a restart mid-turn would
+      // cut the turn); it resumes its own session, so nothing is lost.
+      const p = project(rest[0]);
+      const c = await coordinator(p);
+      if (!c) return console.log(`${p.name} coordinator is not running; drover up starts it`);
+      const st = c.status?.state ?? c.status;
+      if (!["done", "idle"].includes(st)) {
+        process.exitCode = 1;
+        return console.log(`${p.name} coordinator is ${st}: try again when it is idle`);
+      }
+      rememberPlacement(p, (await hc(["get", c.address]).catch(() => ({})))?.labels);
+      await hc(["kill", c.address]).catch(() => {});
+      await hc(["rm", c.address]).catch(() => {});
+      return console.log(`${p.name} coordinator restarted in ${await startCoordinator(p, EXT)}, in its own session`);
+    }
     case "say": {
       // drover say [folder] "message" [--from name]
-      const from = rest.includes("--from") ? rest.splice(rest.indexOf("--from"), 2)[1] : "owner";
+      // inside a routine's script (DROVER_ROUTINE, set by routine-run) a message is the routine's, not the owner's
+      const routine = process.env.DROVER_ROUTINE;
+      const from = rest.includes("--from") ? rest.splice(rest.indexOf("--from"), 2)[1] : routine ? `routine ${routine}` : "owner";
       const hasFolder = rest.length > 0 && fs.existsSync(path.join(rest[0], "drover.json"));
       const p = project(hasFolder ? rest.shift() : undefined);
       if (rest.length === 1 && /^-(h|-help)$/.test(rest[0])) return console.log('usage: drover say [folder] "message" [--from who]');
       const msg = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
-      return console.log(`queued for ${p.name}: ${say(p, msg, from)}`);
+      const file = say(p, msg, from);
+      if (!routine) console.log(`queued for ${p.name}: ${file}`); // a routine's stdout is itself a message: print nothing
+      return;
     }
     case "wake": {
       // drover wake [folder] KEY "message": tell a task's agent, resuming its own session if it has stopped
@@ -45,6 +65,13 @@ async function main() {
       if (!key) throw new Error('usage: drover wake [folder] KEY "message"');
       const msg = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
       return console.log(await wakeTask(p, key.toUpperCase(), msg));
+    }
+    case "worktree": {
+      // drover worktree [folder] KEY REPO: give a task started without a repo its own worktree and branch
+      const hasFolder = rest.length > 2 && fs.existsSync(path.join(rest[0], "drover.json"));
+      const p = project(hasFolder ? rest.shift() : undefined);
+      if (rest.length !== 2) throw new Error("usage: drover worktree [folder] KEY REPO");
+      return console.log(await giveWorktree(p, rest[0], rest[1]));
     }
     case "spawn": {
       // drover spawn [folder] --role R --title T (--brief "text" | --brief-file F) [--repo X] [--of KEY]
@@ -99,7 +126,10 @@ async function main() {
             } else if (r.role) {
               const t = await spawnTask(p, { role: r.role, title: r.title, brief: r.body, routine: r.name }, parent);
               console.log(`${p.name}: ${r.name} started as ${t.key}`);
-            } else say(p, r.body, `routine ${r.name}`);
+            } else {
+              say(p, r.body, `routine ${r.name}`);
+              if (r.at && r.name.startsWith("at-")) fs.rmSync(path.join(p.dir, "routines", `${r.name}.md`), { force: true }); // a spent drover_at
+            }
           } catch (e: any) {
             say(p, `Routine ${r.name} did not start: ${e.message}`, "drover");
           }
@@ -132,7 +162,7 @@ async function main() {
       const p = loadProject(rest[0]);
       const r = loadRoutines(p).find((x) => x.name === rest[1]);
       if (!r) throw new Error(`no routine ${rest[1]}`);
-      const sh = (cmd: string) => spawnSync("bash", ["-lc", cmd], { cwd: p.dir, encoding: "utf8", timeout: 20 * 60e3, env: { ...process.env } });
+      const sh = (cmd: string) => spawnSync("bash", ["-lc", cmd], { cwd: p.dir, encoding: "utf8", timeout: 20 * 60e3, env: { ...process.env, DROVER_ROUTINE: r.name } });
       const out = sh((r.check ?? r.run)!);
       const text = (out.stdout ?? "").trim();
       if (out.status !== 0 && !r.run) return; // check failed or nothing new
@@ -176,9 +206,11 @@ async function main() {
       console.log(`drover: one pi coordinator per project, agents in herdr-core.
 
   drover up [folder]                 start the coordinator (or say where it runs)
+  drover restart [folder]            restart an idle coordinator in its own session, to load updated drover code
   drover say [folder] "text" [--from who]   message the coordinator (queued in inbox/)
   drover ls [folder] [-a]            the coordinator and open tasks (-a: all)
   drover spawn [folder] --role R --title T --brief "..." | --brief-file F [--repo X] [--of KEY]
+  drover worktree [folder] KEY REPO  give a running task its own worktree and branch from origin/main
   drover tick                        run due routines (the drover-tick timer runs this every minute)
   drover health [folder]             concerns about coordinators, agents, routines and the box ("OK" if none)
   drover rotate [folder]             fresh coordinator session once idle (the drover-rotate timer, daily)

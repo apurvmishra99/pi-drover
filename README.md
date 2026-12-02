@@ -26,7 +26,7 @@ flowchart LR
 |---|---|---|
 | Coordinator | One pi session per project that resumes across restarts and rebuilds daily from `memory/now.md` | `drover up`, `rotate` |
 | Tasks | A brief and log per task, a worktree and branch per build, reviewers working in the same worktree | `tasks/<KEY>.md` |
-| News | Agent finished, blocked or exited, sent to the coordinator once and batched, with the screen saved to the task | `src/extension.ts` |
+| News | Agent finished, blocked or exited, sent to the coordinator once and batched, with its last message (pi agents) or screen saved to the task | `src/extension.ts` |
 | Inbox | Messages from you, Slack, routines and watchers, delivered one at a time when the coordinator is free | `inbox/` |
 | Routines | Cron files that start an agent, or run a script first and start an agent only if there's news; `QUIET` runs close themselves | `routines/*.md` |
 | Wake | Messages a task's own agent, resuming its session if it stopped | `drover wake` |
@@ -47,8 +47,10 @@ flowchart LR
 ## Commands
 
     drover up [folder]                start the coordinator, or show where it runs
+    drover restart [folder]           restart it when idle, in its own session, to load new drover code
     drover say [folder] "text"        queue a message for it
     drover wake [folder] KEY "text"   message a task's own agent
+    drover worktree [folder] KEY REPO give a running task its own worktree
     drover ls [folder]                the coordinator and open tasks
     drover health [folder]            problems, one per line, or OK
     drover tick | rotate              timers: routines every minute, a fresh session daily

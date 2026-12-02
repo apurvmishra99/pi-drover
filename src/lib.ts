@@ -17,7 +17,7 @@ export const REGISTRY = path.join(HOME, ".config", "drover", "projects.json");
 
 // ---------- project ----------
 
-export type Role = { cmd: string[]; about: string; readOnly?: boolean };
+export type Role = { cmd: string[]; about: string; readOnly?: boolean; quietMin?: number }; // quietMin: see quietLimit
 export type Routine = { name: string; every: string; prompt: string }; // inline inbox routines in drover.json
 export type Project = {
   dir: string;
@@ -84,7 +84,7 @@ export function register(dir: string) {
 
 // ---------- state (.drover/state.json, not in git) ----------
 
-type State = { next: number; routines: Record<string, number>; seen: Record<string, string>; coordinatorSession?: string; herdrLabels?: Record<string, string>; rotate?: { asked: number; ready?: number } };
+type State = { next: number; routines: Record<string, number>; seen: Record<string, string>; coordinatorSession?: string; coordinatorSince?: number; herdrLabels?: Record<string, string>; rotate?: { asked: number; ready?: number } };
 
 export function stateFile(p: Project) {
   return path.join(p.dir, ".drover", "state.json");
@@ -187,6 +187,18 @@ export function logTask(t: Task, line: string) {
   writeTask(t);
 }
 
+// When the task's last log line was written (ms), 0 if none.
+export function lastLog(t: Task) {
+  const m = [...t.body.matchAll(/^- (\d\d)-(\d\d) (\d\d):(\d\d)Z/gm)].pop();
+  return m ? Date.UTC(new Date().getUTCFullYear(), Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4])) : 0;
+}
+
+// Minutes a working agent may go without a log line before it is flagged (health) and told to the coordinator once
+// (news): its role's quietMin in drover.json, else 180. One-shot reviewers that take minutes deserve a much lower one.
+export function quietLimit(p: Project, t: Task) {
+  return p.roles[t.role]?.quietMin ?? 180;
+}
+
 export function listTasks(p: Project): Task[] {
   const dir = path.join(p.dir, "tasks");
   if (!fs.existsSync(dir)) return [];
@@ -251,7 +263,8 @@ export function say(p: Project, text: string, from = "owner") {
 //   role:            starts that agent with the body as its brief;
 //   check: <cmd>     (with a role) a script runs first, no model: exit non-zero or no output means nothing new, so no
 //                    agent starts; otherwise the agent starts with the script's output under the brief;
-//   run: <cmd>       (no role) only the script runs; anything it prints goes to the coordinator's inbox;
+//   run: <cmd>       (no role) only the script runs; anything it prints goes to the coordinator's inbox (and a
+//                    `drover say` inside it is from "routine <name>", printing nothing);
 //   neither          the body goes to the coordinator's inbox.
 // Scripts run in the project folder through `drover routine-run`, in their own herdr-core terminal, so a slow one
 // never holds up the minute timer. drover.json "routines" (name, every, prompt) are inbox routines too.
@@ -326,6 +339,31 @@ export function routineDue(r: RoutineFile, last: number | undefined, now = Date.
 
 export type SpawnArgs = { role: string; title: string; brief: string; repo?: string; of?: string; routine?: string };
 
+// A fresh worktree and branch from origin/main for a task.
+function newWorktree(p: Project, repoName: string, key: string, title: string) {
+  const repo = p.repos[repoName];
+  if (!repo) throw new Error(`no repo "${repoName}" (repos: ${Object.keys(p.repos).join(", ")})`);
+  const branch = p.branch.replace("{slug}", slugify(title)).replace("{key}", key);
+  const worktree = path.join(p.worktrees, key);
+  git(repo, ["fetch", "-q", "origin", "main"]);
+  git(repo, ["worktree", "add", "-q", "-b", branch, worktree, "origin/main"]);
+  return { repo: repoName, branch, worktree };
+}
+
+// Give a task started without a repo its own worktree (it turned out to need one), and tell its agent if it runs.
+export async function giveWorktree(p: Project, key: string, repo: string): Promise<string> {
+  const t = readTask(p, key);
+  if (!t) throw new Error(`no task ${key}`);
+  if (t.worktree) throw new Error(`${t.key} already works in ${t.worktree}`);
+  Object.assign(t, newWorktree(p, repo, t.key, t.title));
+  logTask(t, `given worktree ${t.worktree} on ${t.branch}`);
+  const msg = `You now have your own worktree: ${t.worktree} (${repo}, branch ${t.branch}, from origin/main). Work there from now on.`;
+  const live = await liveTerminals(p);
+  if (!t.terminal || live[t.terminal]?.state !== "live") return `${t.key} has worktree ${t.worktree} on ${t.branch}; its agent isn't running, so it wasn't told.`;
+  await hc(["send", t.terminal, msg], 120000);
+  return `${t.key} told: ${msg}`;
+}
+
 export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Promise<Task> {
   const role = p.roles[a.role];
   if (!role) throw new Error(`no role "${a.role}" (roles: ${Object.keys(p.roles).join(", ")})`);
@@ -344,14 +382,8 @@ export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Prom
     cwd = base.worktree ?? p.dir;
     Object.assign(t, { of: base.key, repo: base.repo, branch: base.branch, worktree: base.worktree });
   } else if (a.repo) {
-    const repo = p.repos[a.repo];
-    if (!repo) throw new Error(`no repo "${a.repo}" (repos: ${Object.keys(p.repos).join(", ")})`);
-    const branch = p.branch.replace("{slug}", slugify(a.title)).replace("{key}", key);
-    const wt = path.join(p.worktrees, key);
-    git(repo, ["fetch", "-q", "origin", "main"]);
-    git(repo, ["worktree", "add", "-q", "-b", branch, wt, "origin/main"]);
-    cwd = wt;
-    Object.assign(t, { repo: a.repo, branch, worktree: wt });
+    Object.assign(t, newWorktree(p, a.repo, key, a.title));
+    cwd = t.worktree!;
   }
   t.body = `## Brief\n\n${a.brief.trim()}\n\n## Log\n`;
   writeTask(t);
@@ -387,7 +419,43 @@ export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Prom
   return t;
 }
 
-// Wake a task's agent with a message (PR comments, CI): typed into its terminal if it is still running; otherwise its
+// A task's own pi session: the newest one whose first prompt says it is this task's agent.
+export function taskSession(p: Project, t: Task): string | undefined {
+  const dir = path.join(p.dir, ".drover", "sessions");
+  if (!fs.existsSync(dir)) return undefined;
+  const mark = `on task ${t.key} of project ${p.name}.`;
+  const head = (f: string) => {
+    const fd = fs.openSync(f, "r");
+    try {
+      const b = Buffer.alloc(1 << 20); // the first prompt comes after the session header (about 90 KB in)
+      return b.toString("utf8", 0, fs.readSync(fd, b, 0, b.length, 0));
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  const since = Date.parse(t.created) || 0; // older sessions can't be this task's
+  return fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => path.join(dir, f))
+    .map((f) => [f, fs.statSync(f).mtimeMs] as const).filter(([, m]) => m >= since).sort((a, b) => b[1] - a[1])
+    .map(([f]) => f).find((f) => head(f).includes(mark));
+}
+
+// The text of the last assistant message in a pi session (an agent's report), "" if it has none.
+export function lastReply(session: string): string {
+  const lines = fs.readFileSync(session, "utf8").trimEnd().split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let m;
+    try {
+      m = JSON.parse(lines[i]).message;
+    } catch {
+      continue; // a line still being written
+    }
+    if (m?.role === "assistant") return (m.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n").trim();
+  }
+  return "";
+}
+
+// Wake a task's agent with a message (PR comments, CI): passed to a newer task working in its worktree if there is one;
+// else typed into its terminal if it is still running; otherwise its
 // own pi session is resumed (so it remembers the work) in its worktree, or in a fresh one from origin/main on a new
 // branch if the worktree is gone. The task is working again, so its next finish is news for the coordinator.
 export async function wakeTask(p: Project, key: string, message: string): Promise<string> {
@@ -396,6 +464,19 @@ export async function wakeTask(p: Project, key: string, message: string): Promis
   const role = p.roles[t.role];
   if (!role || role.readOnly || t.of?.startsWith("routine:")) throw new Error(`${key} is a ${t.role}${t.of ? ` (${t.of})` : ""}: it can't be woken`);
   const live = await liveTerminals(p);
+  // One writer per worktree: if a newer task's agent is live in this worktree (a follow-up started with of=KEY), the
+  // message goes to it, since waking this one would put two writers in one folder.
+  const holder = t.worktree
+    ? listTasks(p).filter((o) => o.worktree === t.worktree && o.terminal && live[o.terminal]?.state === "live" && !p.roles[o.role]?.readOnly && !o.of?.startsWith("routine:")).pop()
+    : undefined;
+  if (holder && holder.key !== t.key) {
+    await hc(["send", holder.terminal!, `For ${key}, whose worktree you hold: ${message}`], 120000);
+    updateState(p, (s) => void delete s.seen[holder.key]);
+    holder.state = "working";
+    logTask(holder, `woken for ${key}: ${message.split("\n")[0].slice(0, 120)}`);
+    logTask(t, `wake passed to ${holder.key}, which holds the worktree`);
+    return `sent to ${holder.key} (${holder.terminal}), which holds ${key}'s worktree`;
+  }
   updateState(p, (s) => void delete s.seen[key]); // its next finish is news again
   if (t.terminal && live[t.terminal]?.state === "live") {
     await hc(["send", t.terminal, message], 120000);
@@ -417,22 +498,8 @@ export async function wakeTask(p: Project, key: string, message: string): Promis
     fresh = `Your old worktree was gone: ${cwd} is a fresh one from origin/main on branch ${branch}. `;
     t.branch = branch;
   }
-  // its own session: the newest one whose first prompt says it is this task's agent
   const dir = path.join(p.dir, ".drover", "sessions");
-  const mark = `on task ${key} of project ${p.name}.`;
-  const head = (f: string) => {
-    const fd = fs.openSync(f, "r");
-    try {
-      const b = Buffer.alloc(1 << 20); // the first prompt comes after the session header (about 90 KB in)
-      return b.toString("utf8", 0, fs.readSync(fd, b, 0, b.length, 0));
-    } finally {
-      fs.closeSync(fd);
-    }
-  };
-  const session = fs.existsSync(dir)
-    ? fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => path.join(dir, f))
-        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs).find((f) => head(f).includes(mark))
-    : undefined;
+  const session = taskSession(p, t);
   const prompt = (session ? "" : `You are the ${t.role} on task ${key} of project ${p.name}. Your brief is ${t.file}; read it first. The project's rules are in ${p.dir}/AGENTS.md. `) +
     `${fresh}${message}`;
   let cmd = role.cmd.map((x) => (x === "{prompt}" ? prompt : x.replace(/^~(?=\/)/, HOME)));
