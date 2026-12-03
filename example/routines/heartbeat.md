@@ -10,4 +10,4 @@ Heartbeat. You own this project (AGENTS.md). This wake:
    that a reviewer challenges. Never repeat an open or recent task, or something the owner dropped.
 4. A new owner decision gets its record in memory/decisions/; where things stand goes in memory/now.md.
 5. Reconcile the action center with reality: close what is done, and say why anything older than 24 h is still open.
-Report only what changed or needs the owner. If nothing did, end with a line QUIET.
+Report only what changed or needs the owner, in a line or two. If nothing did, say so in one line ("Nothing new."); QUIET is for routine agents, not for you.
