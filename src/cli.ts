@@ -97,6 +97,13 @@ async function main() {
         // A coordinator whose pi died was replaced by a shell (--keep): start pi again in its place. One that was
         // stopped on purpose (no terminal) stays stopped.
         let c = await coordinator(p);
+        // A kept coordinator whose program ended without a shell taking over (seen 3 Dec: it sat "finished" for
+        // 7 hours) is revived too. Only one we stopped on purpose (no terminal at all) stays stopped.
+        if (!c) {
+          const all: any = await hc(["ls", "--all"]).catch(() => ({}));
+          const dead = (all.terminals ?? all.result?.terminals ?? []).find((t: any) => t.name === `${p.name}-coordinator` && t.state !== "live");
+          if (dead) c = { ...dead, agent: "sh" };
+        }
         if (c && ["bash", "sh", "zsh"].includes(c.agent)) {
           rememberPlacement(p, (await hc(["get", c.address]).catch(() => ({})))?.labels);
           await hc(["kill", c.address]).catch(() => {});
