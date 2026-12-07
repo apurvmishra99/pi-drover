@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, findCoordinator, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
+import { HOME, findCoordinator, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
 
 const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
@@ -94,11 +94,10 @@ async function main() {
         } catch {
           continue;
         }
-        // A coordinator whose pi died was replaced by a shell (--keep): start pi again in its place. One that was
-        // stopped on purpose (no terminal) stays stopped.
+        // A coordinator whose pi died was replaced by a shell (--keep): start pi again in its place. A kept coordinator
+        // whose program ended without a shell taking over (seen 3 Dec: it sat "finished" for 7 hours) is revived too.
+        // Only one stopped on purpose (no terminal at all) stays stopped. Either way the owner hears it in one line.
         let c = await coordinator(p);
-        // A kept coordinator whose program ended without a shell taking over (seen 3 Dec: it sat "finished" for
-        // 7 hours) is revived too. Only one we stopped on purpose (no terminal at all) stays stopped.
         if (!c) {
           const all: any = await hc(["ls", "--all"]).catch(() => ({}));
           const dead = (all.terminals ?? all.result?.terminals ?? []).find((t: any) => t.name === `${p.name}-coordinator` && t.state !== "live");
@@ -109,17 +108,14 @@ async function main() {
           await hc(["kill", c.address]).catch(() => {});
           await hc(["rm", c.address]).catch(() => {});
           c = { address: await startCoordinator(p, EXT) };
-          say(p, "Your pi process had died and was restarted by drover tick; check drover_tasks for anything you missed.", "drover");
+          say(p, "Your pi process had died and was restarted by drover tick. Tell the owner in one line that you were down and are back, then check drover_tasks for anything you missed.", "drover");
         }
         const last = readState(p).routines;
-        // Only a run still working (or blocked) holds its routine back. A finished run waiting to be read and closed
-        // doesn't: the coordinator being busy or down must never stop the monitors.
-        const open = new Set(listTasks(p).filter((t) => ["working", "needs-you"].includes(t.state)).map((t) => t.of));
         const parent = c?.address;
         for (const r of loadRoutines(p)) {
           if (!routineDue(r, last[r.name])) continue;
           updateState(p, (s) => void (s.routines[r.name] = Date.now()));
-          if (r.role && open.has(`routine:${r.name}`)) {
+          if (r.role && (await routineRunning(p, r.name))) {
             console.log(`${p.name}: ${r.name} skipped, its last run is still open`);
             continue;
           }
@@ -138,7 +134,10 @@ async function main() {
               if (r.at && r.name.startsWith("at-")) fs.rmSync(path.join(p.dir, "routines", `${r.name}.md`), { force: true }); // a spent drover_at
             }
           } catch (e: any) {
-            say(p, `Routine ${r.name} did not start: ${e.message}`, "drover");
+            // a script still running from an earlier minute (a slow API): skip it like an open agent run; routine-run
+            // stops a script after 20 minutes, so a hung one can't hold its routine for longer
+            if (/name_taken/.test(e.message)) console.log(`${p.name}: ${r.name} skipped, its last run is still going`);
+            else say(p, `Routine ${r.name} did not start: ${e.message}`, "drover");
           }
         }
       }
@@ -186,8 +185,7 @@ async function main() {
         if (!repeat) say(p, `${r.title}:\n\n${text.slice(0, 6000)}`, `routine ${r.name}`);
         return;
       }
-      const open = listTasks(p).some((t) => ["working", "needs-you"].includes(t.state) && t.of === `routine:${r.name}`);
-      if (open) return;
+      if (await routineRunning(p, r.name)) return;
       await spawnTask(p, { role: r.role!, title: r.title, brief: `${r.body}\n\n## What the check found\n\n${text.slice(0, 20000)}`, routine: r.name },
         (await coordinator(p))?.address);
       return;

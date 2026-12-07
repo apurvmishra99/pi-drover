@@ -187,10 +187,10 @@ export function logTask(t: Task, line: string) {
   writeTask(t);
 }
 
-// When the task's last log line was written (ms), 0 if none.
-export function lastLog(t: Task) {
-  const m = [...t.body.matchAll(/^- (\d\d)-(\d\d) (\d\d):(\d\d)Z/gm)].pop();
-  return m ? Date.UTC(new Date().getUTCFullYear(), Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4])) : 0;
+// When the task file was last written (ms): by drover's log lines or the agent's own. Not the time in its last log
+// line: agents write those too and get the date wrong (R-1207 logged yesterday's date and read as 1438 min quiet).
+export function lastWritten(t: Task) {
+  return fs.statSync(t.file).mtimeMs;
 }
 
 // Minutes a working agent may go without a log line before it is flagged (health) and told to the coordinator once
@@ -234,6 +234,18 @@ export async function liveTerminals(p: Project): Promise<Record<string, any>> {
   const out: Record<string, any> = {};
   for (const t of r.terminals ?? []) out[t.address] = t;
   return out;
+}
+
+// A terminal's status word as its program reported it (idle, working, done, blocked, error), undefined if none.
+export const statusOf = (term: any): string | undefined => (typeof term?.status === "string" ? term.status : term?.status?.state);
+
+// A routine's last run holds back its next one only while its agent is still at it. The task file can't tell: it says
+// working until the coordinator's poll moves it on, which never happens while the coordinator is down (3 Dec), and a
+// run that settled done, idle or in error (a provider limit, 4 Dec) is not at it any more.
+export async function routineRunning(p: Project, name: string) {
+  const live = await liveTerminals(p);
+  return listTasks(p).some((t) => t.of === `routine:${name}` && ["working", "needs-you"].includes(t.state) && live[t.terminal!]?.state === "live" &&
+    !["done", "idle", "error"].includes(statusOf(live[t.terminal!])!));
 }
 
 export function git(cwd: string, args: string[]) {
@@ -392,7 +404,8 @@ export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Prom
     `The project's rules are in ${p.dir}/AGENTS.md (the parts for agents apply to you). ` +
     (t.branch && !role.readOnly ? `Work in ${cwd} on branch ${t.branch}; commit as you go. ` : `Work in ${cwd}. `) +
     (role.readOnly ? "You are read-only: change nothing, report findings with a level (blocker, major, minor). " : "") +
-    `${p.workerNotes} When you are done, end with a short report: what you did, how you checked it, links, open questions.`;
+    `${p.workerNotes} When you are done, end with a short report: what you did, how you checked it, links, open questions. ` +
+    "Leave the front matter of your task file alone (drover keeps it): your last message is your report.";
   let cmd = role.cmd.map((x) => (x === "{prompt}" ? prompt : x.replace(/^~(?=\/)/, HOME)));
   // pi agents keep their sessions apart from the coordinator's (same folder otherwise: they would mix).
   if (cmd[0] === "pi" && !cmd.includes("--no-session") && !cmd.includes("--session-dir"))
@@ -452,6 +465,24 @@ export function lastReply(session: string): string {
     if (m?.role === "assistant") return (m.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n").trim();
   }
   return "";
+}
+
+// What a pi session cost, for a task's log: "57 steps, 4.6M tokens read, 25 min" (steps are assistant messages,
+// tokens read are input plus cache reads, minutes from its first entry to its last).
+export function sessionCost(session: string): string {
+  let steps = 0, read = 0, first = 0, last = 0;
+  for (const line of fs.readFileSync(session, "utf8").split("\n")) {
+    let d;
+    try {
+      d = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const at = Date.parse(d.timestamp);
+    if (at) [first, last] = [first || at, at];
+    if (d.message?.role === "assistant") [steps, read] = [steps + 1, read + (d.message.usage?.input ?? 0) + (d.message.usage?.cacheRead ?? 0)];
+  }
+  return `${steps} steps, ${(read / 1e6).toFixed(1)}M tokens read, ${Math.round((last - first) / 60e3)} min`;
 }
 
 // Wake a task's agent with a message (PR comments, CI): passed to a newer task working in its worktree if there is one;

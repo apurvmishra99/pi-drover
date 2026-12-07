@@ -14,8 +14,8 @@ import {
   git,
   giveWorktree,
   hc,
-  lastLog,
   lastReply,
+  lastWritten,
   listTasks,
   liveTerminals,
   loadProject,
@@ -24,6 +24,7 @@ import {
   readState,
   readTask,
   say,
+  sessionCost,
   slugify,
   spawnTask,
   taskSession,
@@ -100,6 +101,7 @@ export default function drover(pi: ExtensionAPI) {
     let state = t.state;
     let what = "";
     if (now === "blocked") [state, what] = ["needs-you", "is blocked (a prompt or a question on its screen)"];
+    else if (now === "error") [state, what] = ["needs-you", `stopped with an error: ${(await hc(["get", terminal]).catch(() => ({})))?.status?.msg ?? "?"}`];
     else if (now === "exited") [state, what] = ["finished", `exited${exit ? ` (${exit})` : ""}`];
     else if ((now === "done" || now === "idle") && prev === "working") [state, what] = ["finished", "finished its turn"];
     else if (now === "working" && t.state !== "working") [state, what] = ["working", ""];
@@ -121,20 +123,23 @@ export default function drover(pi: ExtensionAPI) {
     const cmd = p!.roles[t.role]?.cmd ?? [];
     const session = state === "finished" && cmd[0] === "pi" && !cmd.includes("--no-session") ? taskSession(p!, t) : undefined;
     const said = session ? lastReply(session) : "";
+    const cost = session ? sessionCost(session) : "";
     const screen = said || (await tail(terminal));
+    const reported = t.body.includes("\n### Report (");
+    // keep the report: the terminal goes when the task is closed (drover issue 3)
+    t.body = t.body.replace(/\n*$/, "\n") + `\n### Report (${new Date().toISOString().slice(5, 16).replace("T", " ")}Z, ${what}${cost && `, ${cost}`})\n\n\`\`\`\n${screen}\n\`\`\`\n`;
+    writeTask(t);
     // A routine run that found nothing ends with a line "QUIET": close it here; the coordinator never wakes for it.
-    // A woken builder that only replied (nothing to fix) ends the same way.
-    if (state === "finished" && /^\s*QUIET\b/m.test(screen.split("\n").slice(-15).join("\n"))) {
+    // A woken builder that only replied (nothing to fix) ends the same way, but only once it has reported: a wake
+    // that lands during its first turn must not swallow its first report (R-974, 2 Dec).
+    if (state === "finished" && (t.of?.startsWith("routine:") || reported) && /^\s*QUIET\b/m.test(screen.split("\n").slice(-15).join("\n"))) {
       await hc(["kill", terminal]).catch(() => {});
       await hc(["rm", terminal]).catch(() => {});
       t.state = "done";
-      logTask(t, "quiet, closed by drover");
+      logTask(t, `quiet, closed by drover${cost && ` (${cost})`}`);
       return refreshStatus();
     }
-    // keep the report: the terminal goes when the task is closed (drover issue 3)
-    t.body = t.body.replace(/\n*$/, "\n") + `\n### Report (${new Date().toISOString().slice(5, 16).replace("T", " ")}Z, ${what})\n\n\`\`\`\n${screen}\n\`\`\`\n`;
-    writeTask(t);
-    const news = `${key} (${t.role}: ${t.title}) ${what}.\n${said ? "Its last message" : "Its screen, last lines"} (also saved in ${t.file}):\n\n${screen}`;
+    const news = `${key} (${t.role}: ${t.title}) ${what}${cost && ` (${cost})`}.\n${said ? "Its last message" : "Its screen, last lines"} (also saved in ${t.file}):\n\n${screen}`;
     if (state === "needs-you") post("drover-news", news, { key, state });
     else queueNews(key, news);
     refreshStatus();
@@ -144,25 +149,34 @@ export default function drover(pi: ExtensionAPI) {
   let first = true;
   async function poll() {
     // tasks before terminals: a task started between the two reads would otherwise look exited
-    const tasks = listTasks(p!).filter((t) => OPEN.has(t.state) && t.terminal);
+    const all = listTasks(p!);
     let live: Record<string, any>;
     try {
       live = await liveTerminals(p!);
     } catch {
       return; // hc restarting: next round
     }
+    // Only drover closes a task (and stops its agent). One whose agent marked it done in its own file while we last saw
+    // it working (R-1129, 4 Dec) is put back, so its finish is news as usual.
+    for (const t of all.filter((t) => ["done", "dropped"].includes(t.state) && status[t.terminal!] === "working" && live[t.terminal!]?.state === "live" && !closing.has(t.key))) {
+      t.state = "working";
+      logTask(t, "back to working: the agent marked its own task closed, and only drover closes tasks");
+    }
+    const tasks = all.filter((t) => OPEN.has(t.state) && t.terminal);
     for (const t of tasks) {
       const term = live[t.terminal!];
       keyOf[t.terminal!] = t.key;
       const now = !term || term.state !== "live" ? "exited" : typeof term.status === "string" ? term.status : term.status?.state;
       if (!now) continue;
+      // idle before its first turn is pi starting up, not a finish (turn counts the times it stopped working)
+      if (now === "idle" && !term.turn) continue;
       if (first && status[t.terminal!] === undefined) status[t.terminal!] = t.state === "working" ? "working" : now;
       await onStatus(t.terminal!, now, term?.exit_code != null ? `code ${term.exit_code}` : undefined);
     }
     first = false;
-    // an agent working far longer than its role takes may be hung: news once per working stretch (keyed by its last log line)
+    // an agent working far longer than its role takes may be hung: news once per quiet stretch (keyed by its file's mtime)
     for (const t of listTasks(p!).filter((t) => t.state === "working")) {
-      const since = lastLog(t);
+      const since = lastWritten(t);
       const min = (Date.now() - since) / 60e3;
       const mark = `${t.key}:quiet`;
       if (!since || min < quietLimit(p!, t) || readState(p!).seen[mark] === String(since)) continue;
@@ -341,13 +355,18 @@ export default function drover(pi: ExtensionAPI) {
         await hc(["kill", t.terminal]).catch(() => {});
         await hc(["rm", t.terminal]).catch(() => {}); // a finished terminal would otherwise stay listed in hc forever
       }
+      // a reviewer or follow-up (of: another task) works in that task's worktree; a routine run's worktree is its own
       let wt = "";
-      if (a.remove_worktree && t.worktree && !t.of && fs.existsSync(t.worktree)) {
-        const dirty = git(t.worktree, ["status", "--porcelain"]);
-        if (dirty) wt = " Worktree kept: it has uncommitted changes.";
+      if (a.remove_worktree) {
+        if (!t.worktree || !fs.existsSync(t.worktree)) wt = " No worktree to remove.";
+        else if (t.of && !t.of.startsWith("routine:")) wt = ` Worktree kept: it is ${t.of}'s.`;
         else {
-          git(p.repos[t.repo!] ?? t.worktree, ["worktree", "remove", t.worktree]);
-          wt = " Worktree removed.";
+          const dirty = git(t.worktree, ["status", "--porcelain"]);
+          if (dirty) wt = ` Worktree kept: it has uncommitted changes:\n${dirty.split("\n").slice(0, 20).join("\n")}`;
+          else {
+            git(p.repos[t.repo!] ?? t.worktree, ["worktree", "remove", t.worktree]);
+            wt = " Worktree removed.";
+          }
         }
       }
       t.state = a.outcome;

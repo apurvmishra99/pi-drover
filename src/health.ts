@@ -2,7 +2,7 @@
 // per concern ("OK" when none); exit 1 when there is a concern. Used by the owner's monitoring.
 import fs from "node:fs";
 import path from "node:path";
-import { cronMatches, findCoordinator, freeGb, lastLog, listTasks, liveTerminals, loadProject, loadRoutines, quietLimit, readState, registeredProjects } from "./lib.ts";
+import { cronMatches, findCoordinator, freeGb, hc, lastWritten, listTasks, liveTerminals, loadProject, loadRoutines, quietLimit, readState, registeredProjects } from "./lib.ts";
 
 export async function health(dirs: string[]) {
   const issues: string[] = [];
@@ -26,12 +26,13 @@ export async function health(dirs: string[]) {
     const tasks = listTasks(p);
     for (const t of tasks) {
       const term = t.terminal ? live[t.terminal] : undefined;
-      const age = (now - lastLog(t)) / 60e3;
+      const age = (now - lastWritten(t)) / 60e3;
       if (t.state === "working" && !term) issues.push(`${p.name}: ${t.key} is working but its terminal is gone`);
       if (t.state === "working" && st(term) === "blocked") issues.push(`${p.name}: ${t.key} is blocked on its screen`);
+      if (["working", "needs-you"].includes(t.state) && st(term) === "error") issues.push(`${p.name}: ${t.key} stopped with an error: ${(await hc(["get", t.terminal!]).catch(() => ({})))?.status?.msg ?? "?"}`);
       if (t.state === "needs-you" && age > 15) issues.push(`${p.name}: ${t.key} needs attention for ${age.toFixed(0)} min`);
       if (t.state === "finished" && age > 30) issues.push(`${p.name}: ${t.key} finished ${age.toFixed(0)} min ago and is unread/unclosed`);
-      if (t.state === "working" && age > quietLimit(p, t)) issues.push(`${p.name}: ${t.key} (${t.role}) has had no log line for ${age.toFixed(0)} min`);
+      if (t.state === "working" && age > quietLimit(p, t)) issues.push(`${p.name}: ${t.key} (${t.role}) has not written to its task file for ${age.toFixed(0)} min`);
     }
     for (const r of loadRoutines(p)) {
       if (r.paused || !r.schedule) continue;
