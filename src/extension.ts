@@ -102,7 +102,13 @@ export default function drover(pi: ExtensionAPI) {
     let what = "";
     if (now === "blocked") [state, what] = ["needs-you", "is blocked (a prompt or a question on its screen)"];
     else if (now === "error") [state, what] = ["needs-you", `stopped with an error: ${(await hc(["get", terminal]).catch(() => ({})))?.status?.msg ?? "?"}`];
-    else if (now === "exited") [state, what] = ["finished", `exited${exit ? ` (${exit})` : ""}`];
+    else if (now === "exited") {
+      // a burst of closes can drop live terminals from one `hc ls` (drover issue 23): believe an exit only once `get` agrees
+      await new Promise((r) => setTimeout(r, 2500));
+      const again = await hc(["get", terminal]).catch(() => undefined);
+      if (again?.state === "live") return void (status[terminal] = prev);
+      [state, what] = ["finished", `exited${exit ? ` (${exit})` : ""}`];
+    }
     else if ((now === "done" || now === "idle") && prev === "working") [state, what] = ["finished", "finished its turn"];
     else if (now === "working" && t.state !== "working") [state, what] = ["working", ""];
     else return;
