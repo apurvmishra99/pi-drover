@@ -8,7 +8,9 @@ import { HOME, findCoordinator, rememberPlacement, findProject, giveWorktree, hc
 
 const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
-const [cmd, ...rest] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+// --help anywhere prints the usage: a command like restart must never run when someone only asked what it does
+const [cmd, ...rest] = argv.some((a) => /^-(h|-help)$/.test(a)) ? ["help"] : argv;
 
 function project(dirArg?: string) {
   const p = dirArg && fs.existsSync(path.join(dirArg, "drover.json")) ? loadProject(dirArg) : findProject(process.cwd());
@@ -51,7 +53,6 @@ async function main() {
       const from = rest.includes("--from") ? rest.splice(rest.indexOf("--from"), 2)[1] : routine ? `routine ${routine}` : "owner";
       const hasFolder = rest.length > 0 && fs.existsSync(path.join(rest[0], "drover.json"));
       const p = project(hasFolder ? rest.shift() : undefined);
-      if (rest.length === 1 && /^-(h|-help)$/.test(rest[0])) return console.log('usage: drover say [folder] "message" [--from who]');
       const msg = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
       const file = say(p, msg, from);
       if (!routine) console.log(`queued for ${p.name}: ${file}`); // a routine's stdout is itself a message: print nothing
