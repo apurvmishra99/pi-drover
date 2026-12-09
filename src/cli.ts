@@ -88,6 +88,14 @@ async function main() {
     case "tick": {
       // Every minute (systemd timer). Routines with a role start their agent here (one open run at a time); the
       // others go to the coordinator's inbox. Its news reaches the coordinator like any task's.
+      // A full disk stops every agent in every project at once (8 Dec: 4.8 MB free, found only when a builder's
+      // commands failed). Each running coordinator hears it once per drop under the floor, while there is room to act.
+      const df = fs.statfsSync(HOME);
+      const diskGb = (df.bavail * df.bsize) / 2 ** 30;
+      const lowMark = path.join(HOME, ".cache", "drover-disk-low");
+      const diskNews = diskGb < 10 && !fs.existsSync(lowMark);
+      if (diskNews) fs.mkdirSync(path.dirname(lowMark), { recursive: true }), fs.writeFileSync(lowMark, "");
+      if (diskGb >= 10) fs.rmSync(lowMark, { force: true });
       for (const dir of registeredProjects()) {
         let p;
         try {
@@ -111,6 +119,7 @@ async function main() {
           c = { address: await startCoordinator(p, EXT) };
           say(p, "Your pi process had died and was restarted by drover tick. Tell the owner in one line that you were down and are back, then check drover_tasks for anything you missed.", "drover");
         }
+        if (diskNews && c) say(p, `The box has ${diskGb.toFixed(1)} GB of disk free (all projects share it). If your agents are the cause, find it and free space now (docker system df, du -sh ~/.worktrees/* /tmp); tell the owner in one line either way.`, "drover");
         const last = readState(p).routines;
         const parent = c?.address;
         for (const r of loadRoutines(p)) {
