@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, findCoordinator, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
+import { HOME, findCoordinator, handoffNotes, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
 
 const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
@@ -162,13 +162,19 @@ async function main() {
         const c = await coordinator(p);
         if (!c) continue; // stopped on purpose: leave it
         await hc(["wait", c.address, "--timeout", "1800"], 1900e3).catch(() => {});
+        // What the old session knew that memory may not: its handoff notes (#28) and the timers it set (#27)
+        const old = readState(p).coordinatorSession;
+        const notes = old ? handoffNotes(old).map((n) => `- (${n.kind}, ${String(n.at).slice(5, 16).replace("T", " ")}Z) ${n.text}`) : [];
+        const timers = loadRoutines(p).filter((r) => r.at && !r.paused).map((r) => `- ${r.at}: ${r.body.replace(/\s+/g, " ").slice(0, 100)} (routines/${r.name}.md)`);
         rememberPlacement(p, (await hc(["get", c.address]).catch(() => ({})))?.labels);
         await hc(["kill", c.address]).catch(() => {});
         await hc(["rm", c.address]).catch(() => {});
         updateState(p, (s) => void delete s.coordinatorSession);
         const addr = await startCoordinator(p, EXT);
         say(p, "Fresh session (daily rotation, so context stays small). Read memory/now.md, memory/lessons.md and AGENTS.md, " +
-          "check drover_tasks and the newest files in inbox/.done/ (and .drover/handoff.md if it is there), then carry on. Nothing needs saying to the owner unless something is waiting on him.", "drover");
+          "check drover_tasks and the newest files in inbox/.done/, then carry on. Nothing needs saying to the owner unless something is waiting on him." +
+          `\n\nTimers already set (don't set them again):\n${timers.join("\n") || "- none"}` +
+          (notes.length ? `\n\nThe last session's handoff notes:\n${notes.join("\n")}` : ""), "drover");
         console.log(`${p.name}: coordinator rotated to ${addr}`);
       }
       return;

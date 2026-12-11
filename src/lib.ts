@@ -592,3 +592,11 @@ function herdrPlacement(p: Project, t: Task, a: SpawnArgs): string[] {
   const tab = `tbdrover${p.name}${group}`.toLowerCase().replace(/[^a-z0-9]/g, "");
   return ["--label", `herdr.space=${space}`, "--label", `herdr.tab=${tab}`, "--label", `where=${p.name} / ${group}`];
 }
+
+// A session's handoff_note entries. The path rule is handoff.ts's notesFile (that extension stands alone, so it is
+// repeated here): ~/.pi/handoff/notes/<session path, non-word characters as _, last 120>.jsonl
+export function handoffNotes(session: string): { at: string; kind: string; text: string }[] {
+  const f = path.join(HOME, ".pi", "handoff", "notes", session.replace(/[^\w.-]/g, "_").slice(-120) + ".jsonl");
+  if (!fs.existsSync(f)) return [];
+  return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
