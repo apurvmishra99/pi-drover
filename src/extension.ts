@@ -187,7 +187,14 @@ export default function drover(pi: ExtensionAPI) {
       const mark = `${t.key}:quiet`;
       if (!since || min < quietLimit(p!, t) || readState(p!).seen[mark] === String(since)) continue;
       updateState(p!, (s) => void (s.seen[mark] = String(since)));
-      queueNews(t.key, `${t.key} (${t.role}: ${t.title}) has been working for ${Math.round(min)} min with no news (its role's limit is ${quietLimit(p!, t)} min): peek at it, nudge it or start it again.`);
+      // A read-only agent writes nothing to its task file until it reports, so its own session says whether it is
+      // still stepping or hung (#26: a reviewer 8 s from its report was closed as hung)
+      const session = taskSession(p!, t);
+      const ago = session ? (Date.now() - fs.statSync(session).mtimeMs) / 60e3 : undefined;
+      const head = `${t.key} (${t.role}: ${t.title}) has been working for ${Math.round(min)} min with no news (its role's limit is ${quietLimit(p!, t)} min)`;
+      queueNews(t.key, ago !== undefined && ago < 10
+        ? `${head}, but its session last stepped ${ago < 1 ? "under a minute" : `${Math.round(ago)} min`} ago: it is still working, so let it finish unless it is going in circles.`
+        : `${head}${ago !== undefined ? `, and its session last stepped ${Math.round(ago)} min ago` : ""}: peek at it, nudge it or start it again.`);
     }
   }
 
