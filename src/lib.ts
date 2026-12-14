@@ -405,7 +405,8 @@ export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Prom
     (t.branch && !role.readOnly ? `Work in ${cwd} on branch ${t.branch}; commit as you go. ` : `Work in ${cwd}. `) +
     (role.readOnly ? "You are read-only: change nothing, report findings with a level (blocker, major, minor). " : "") +
     `${p.workerNotes} When you are done, end with a short report: what you did, how you checked it, links, open questions. ` +
-    "Leave the front matter of your task file alone (drover keeps it): your last message is your report.";
+    "Leave the front matter of your task file alone (drover keeps it): your last message is your report. " +
+    "A line you add to its Log starts with the output of `date -u '+%m-%d %H:%MZ'`, run as you write the line (never a time from memory).";
   let cmd = role.cmd.map((x) => (x === "{prompt}" ? prompt : x.replace(/^~(?=\/)/, HOME)));
   // pi agents keep their sessions apart from the coordinator's (same folder otherwise: they would mix).
   if (cmd[0] === "pi" && !cmd.includes("--no-session") && !cmd.includes("--session-dir"))
