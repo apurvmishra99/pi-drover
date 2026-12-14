@@ -188,6 +188,17 @@ async function main() {
       const out = sh((r.check ?? r.run)!);
       const text = (out.stdout ?? "").trim();
       if (out.status !== 0 && !r.run) return; // check failed or nothing new
+      if (r.run) {
+        // A run that exits non-zero failed. A passing failure (a rate limit the next run clears) is not news: say it
+        // only once it has failed failAfter runs in a row (#30). A run that exits 0 resets the count.
+        let fails = 0;
+        updateState(p, (s: any) => {
+          const f = (s.routineFails ??= {});
+          fails = f[r.name] = out.status === 0 ? 0 : (f[r.name] ?? 0) + 1;
+          if (!fails) delete f[r.name];
+        });
+        if (fails && fails < Number(r.failAfter ?? 3)) return;
+      }
       if (!text) return;
       if (r.run) {
         // the same message again within 6 h (a failure that repeats every run) is said once

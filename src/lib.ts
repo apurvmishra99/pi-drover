@@ -281,7 +281,7 @@ export function say(p: Project, text: string, from = "owner") {
 // Scripts run in the project folder through `drover routine-run`, in their own herdr-core terminal, so a slow one
 // never holds up the minute timer. drover.json "routines" (name, every, prompt) are inbox routines too.
 
-export type RoutineFile = { name: string; schedule?: string; at?: string; role?: string; check?: string; run?: string; title: string; body: string; paused: boolean };
+export type RoutineFile = { name: string; schedule?: string; at?: string; role?: string; check?: string; run?: string; failAfter?: string; title: string; body: string; paused: boolean };
 
 export function loadRoutines(p: Project): RoutineFile[] {
   const out: RoutineFile[] = p.routines.map((r) => ({ name: r.name, schedule: everyToCron(r.every), title: r.name, body: r.prompt, paused: false }));
@@ -296,7 +296,7 @@ export function loadRoutines(p: Project): RoutineFile[] {
       const i = line.indexOf(":");
       if (i > 0) fm[line.slice(0, i).trim()] = line.slice(i + 1).trim();
     }
-    out.push({ name: f.slice(0, -3), schedule: fm.schedule, at: fm.at, role: fm.role, check: fm.check, run: fm.run, title: fm.title ?? f.slice(0, -3), body: m[2].trim(), paused: fm.paused === "true" });
+    out.push({ name: f.slice(0, -3), schedule: fm.schedule, at: fm.at, role: fm.role, check: fm.check, run: fm.run, failAfter: fm.failAfter, title: fm.title ?? f.slice(0, -3), body: m[2].trim(), paused: fm.paused === "true" });
   }
   return out;
 }
