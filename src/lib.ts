@@ -599,5 +599,8 @@ function herdrPlacement(p: Project, t: Task, a: SpawnArgs): string[] {
 export function handoffNotes(session: string): { at: string; kind: string; text: string }[] {
   const f = path.join(HOME, ".pi", "handoff", "notes", session.replace(/[^\w.-]/g, "_").slice(-120) + ".jsonl");
   if (!fs.existsSync(f)) return [];
-  return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const ns = fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // a "done" note ends the earlier notes whose text starts with its text (#32), as in handoff.ts notesOf
+  const ends = ns.filter((n) => n.kind === "done").map((n) => String(n.text).trim()).filter((e) => e.length >= 8);
+  return ns.filter((n) => n.kind !== "done" && !ends.some((e) => String(n.text).trim().startsWith(e)));
 }

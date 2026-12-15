@@ -71,8 +71,13 @@ export default function handoff(pi: ExtensionAPI) {
   };
 
   const notesFile = (session: string) => path.join(NOTES, session.replace(/[^\w.-]/g, "_").slice(-120) + ".jsonl");
-  const notesOf = (files: string[]) =>
-    files.flatMap((f) => readJsonl(notesFile(f)) as any[]).sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  // A "done" note ends the earlier notes whose text starts with its text (#32); both drop out. lib.ts handoffNotes
+  // applies the same rule for the daily rotation.
+  const notesOf = (files: string[]) => {
+    const ns = files.flatMap((f) => readJsonl(notesFile(f)) as any[]).sort((a, b) => String(a.at).localeCompare(String(b.at)));
+    const ends = ns.filter((n) => n.kind === "done").map((n) => String(n.text).trim()).filter((e) => e.length >= 8);
+    return ns.filter((n) => n.kind !== "done" && !ends.some((e) => String(n.text).trim().startsWith(e)));
+  };
 
   function packet(ctx: any, goal: string, distilled: string): string {
     const branch: Entry[] = ctx.sessionManager.getBranch();
@@ -253,9 +258,10 @@ export default function handoff(pi: ExtensionAPI) {
     name: "handoff_note",
     label: "Note for later",
     description:
-      "Record something the next context window must not lose: a constraint the person set, a discovery, an approach tried and rejected (and why), or unfinished work. Short and specific. Notes ride along in every handoff.",
+      "Record something the next context window must not lose: a constraint the person set, a discovery, an approach tried and rejected (and why), or unfinished work. Short and specific. Notes ride along in every handoff. " +
+      "When unfinished work is finished, end its note: kind done, text = the first words of that note, copied exactly.",
     parameters: Type.Object({
-      kind: Type.Union([Type.Literal("constraint"), Type.Literal("discovery"), Type.Literal("rejected"), Type.Literal("unfinished")]),
+      kind: Type.Union([Type.Literal("constraint"), Type.Literal("discovery"), Type.Literal("rejected"), Type.Literal("unfinished"), Type.Literal("done")]),
       text: Type.String({ description: "One or two sentences" }),
     }),
     async execute(_id, a) {
