@@ -127,7 +127,7 @@ export default function drover(pi: ExtensionAPI) {
     if (closing.has(key) || !OPEN.has(readTask(p!, key)?.state ?? "")) return refreshStatus();
     // a pi agent's report is its last message in its session; the pane can show older output (scrolled, mid-redraw)
     const cmd = p!.roles[t.role]?.cmd ?? [];
-    const session = state === "finished" && cmd[0] === "pi" && !cmd.includes("--no-session") ? taskSession(p!, t) : undefined;
+    const session = state === "finished" && ((cmd[0] === "pi" && !cmd.includes("--no-session")) || cmd[0] === "claude") ? taskSession(p!, t) : undefined;
     const said = session ? lastReply(session) : "";
     const cost = session ? sessionCost(session) : "";
     const screen = said || (await tail(terminal));

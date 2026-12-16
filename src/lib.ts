@@ -433,10 +433,12 @@ export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Prom
   return t;
 }
 
-// A task's own pi session: the newest one whose first prompt says it is this task's agent.
+// A task's own session: the newest one whose first prompt says it is this task's agent. pi agents keep theirs in the
+// project's .drover/sessions; a claude -p agent's is its Claude Code transcript (#25, #33).
 export function taskSession(p: Project, t: Task): string | undefined {
-  const dir = path.join(p.dir, ".drover", "sessions");
-  if (!fs.existsSync(dir)) return undefined;
+  const claude = path.join(HOME, ".claude", "projects");
+  const dirs = [path.join(p.dir, ".drover", "sessions"), ...(fs.existsSync(claude) ? fs.readdirSync(claude).map((d) => path.join(claude, d)) : [])]
+    .filter((d) => fs.existsSync(d) && fs.statSync(d).isDirectory());
   const mark = `on task ${t.key} of project ${p.name}.`;
   const head = (f: string) => {
     const fd = fs.openSync(f, "r");
@@ -448,7 +450,7 @@ export function taskSession(p: Project, t: Task): string | undefined {
     }
   };
   const since = Date.parse(t.created) || 0; // older sessions can't be this task's
-  return fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => path.join(dir, f))
+  return dirs.flatMap((dir) => fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => path.join(dir, f)))
     .map((f) => [f, fs.statSync(f).mtimeMs] as const).filter(([, m]) => m >= since).sort((a, b) => b[1] - a[1])
     .map(([f]) => f).find((f) => head(f).includes(mark));
 }
@@ -472,6 +474,7 @@ export function lastReply(session: string): string {
 // tokens read are input plus cache reads, minutes from its first entry to its last).
 export function sessionCost(session: string): string {
   let steps = 0, read = 0, first = 0, last = 0;
+  const seen = new Set<string>(); // Claude Code writes one line per content block of a message, each with its usage
   for (const line of fs.readFileSync(session, "utf8").split("\n")) {
     let d;
     try {
@@ -481,7 +484,11 @@ export function sessionCost(session: string): string {
     }
     const at = Date.parse(d.timestamp);
     if (at) [first, last] = [first || at, at];
-    if (d.message?.role === "assistant") [steps, read] = [steps + 1, read + (d.message.usage?.input ?? 0) + (d.message.usage?.cacheRead ?? 0)];
+    const m = d.message;
+    if (m?.role !== "assistant" || (m.id && seen.has(m.id))) continue;
+    if (m.id) seen.add(m.id);
+    const u = m.usage ?? {};
+    [steps, read] = [steps + 1, read + (u.input ?? u.input_tokens ?? 0) + (u.cacheRead ?? u.cache_read_input_tokens ?? 0)];
   }
   return `${steps} steps, ${(read / 1e6).toFixed(1)}M tokens read, ${Math.round((last - first) / 60e3)} min`;
 }
