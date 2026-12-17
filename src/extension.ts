@@ -28,6 +28,7 @@ import {
   slugify,
   spawnTask,
   taskSession,
+  lastUserText,
   updateState,
   writeTask,
 } from "./lib.ts";
@@ -119,8 +120,19 @@ export default function drover(pi: ExtensionAPI) {
       s.seen[key] = sig;
     });
     if (!what && state !== "working") return;
+    // A turn drover didn't start (no tell, wake or worktree line just written) began from a message typed into the pane
+    // (#34): log it, and say so in the finish news, so its report reads as a reply to a person, not the task's result.
+    const cmd0 = p!.roles[t.role]?.cmd ?? [];
+    const typed = !what && Date.now() - lastWritten(t) > 60e3 && cmd0[0] === "pi" ? lastUserText(taskSession(p!, t) ?? "") : "";
+    const fromPerson = !!typed && !typed.startsWith("<hc from");
+    if (fromPerson) updateState(p!, (s) => void (s.seen[`${key}:typed`] = "1"));
+    if (what && state === "finished") {
+      let was = false;
+      updateState(p!, (s) => { was = !!s.seen[`${key}:typed`]; delete s.seen[`${key}:typed`]; });
+      if (was) what += ", answering a message typed in its pane";
+    }
     t.state = state;
-    logTask(t, what ? `${t.role} ${what}` : `${t.role} working again`);
+    logTask(t, what ? `${t.role} ${what}` : fromPerson ? `typed in the pane: ${typed.split("\n")[0].slice(0, 120)}` : `${t.role} working again`);
     if (!what) return refreshStatus();
     await new Promise((r) => setTimeout(r, 2500)); // let the screen settle
     // closed meanwhile (drover_close kills the terminal, which this poll sees as an exit): leave it closed

@@ -616,6 +616,27 @@ export function handoffNotes(session: string): { at: string; kind: string; text:
 // keeps its worktree for comment wakes, and nothing brings it back up once the PR merges. Each costs 1 to 3 GB.
 export function closedWorktrees(p: Project): string[] {
   if (!fs.existsSync(p.worktrees)) return [];
+  // a follow-up task may work on in a closed task's worktree (R-2114 in R-2087's): that one is still in use
+  const inUse = new Set(listTasks(p).filter((t) => !["done", "dropped"].includes(t.state) && t.worktree).map((t) => path.resolve(t.worktree!)));
   return fs.readdirSync(p.worktrees).filter((k) => fs.statSync(path.join(p.worktrees, k)).isDirectory())
+    .filter((k) => !inUse.has(path.resolve(p.worktrees, k)))
     .filter((k) => { const t = readTask(p, k); return !t || ["done", "dropped"].includes(t.state); }).sort();
+}
+
+// The text of the last user message in a session ("" if none or no session).
+export function lastUserText(session: string): string {
+  if (!session || !fs.existsSync(session)) return "";
+  const lines = fs.readFileSync(session, "utf8").trimEnd().split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let m;
+    try {
+      m = JSON.parse(lines[i]).message;
+    } catch {
+      continue;
+    }
+    if (m?.role !== "user") continue;
+    const c = m.content;
+    return (typeof c === "string" ? c : (c ?? []).filter((x: any) => x.type === "text").map((x: any) => x.text).join("\n")).trim();
+  }
+  return "";
 }
