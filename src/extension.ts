@@ -28,6 +28,7 @@ import {
   slugify,
   spawnTask,
   taskSession,
+  setTimer,
   lastUserText,
   updateState,
   writeTask,
@@ -423,17 +424,12 @@ export default function drover(pi: ExtensionAPI) {
       "Wake yourself at a set time (UTC) with this text, as an inbox message; use it instead of waiting for a heartbeat. when: HH:MM (the next one) or YYYY-MM-DD HH:MM.",
     parameters: Type.Object({ when: Type.String(), text: Type.String() }),
     async execute(_id, a) {
-      const short = /^\d\d?:\d\d$/.test(a.when.trim());
-      let at = short ? `${new Date().toISOString().slice(0, 10)} ${a.when.trim().padStart(5, "0")}` : a.when.trim();
-      let t = Date.parse(at.replace(" ", "T") + ":00Z");
-      if (!/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(at) || isNaN(t)) return text("Not set: when is HH:MM or YYYY-MM-DD HH:MM (UTC).");
-      if (short && t + 60e3 <= Date.now()) at = new Date((t += 86400e3)).toISOString().slice(0, 16).replace("T", " ");
-      if (t + 60e3 <= Date.now()) return text(`Not set: ${at}Z has passed.`);
-      // an at: routine with no role or script: drover tick puts its body in the inbox at that minute, then removes it
-      const name = `at-${at.replace(/\D/g, "")}-${slugify(a.text).slice(0, 30)}`.replace(/-$/, "");
-      fs.mkdirSync(path.join(p.dir, "routines"), { recursive: true });
-      fs.writeFileSync(path.join(p.dir, "routines", `${name}.md`), `---\nat: ${at}\n---\n${a.text.trim()}\n`);
-      return text(`Set: at ${at}Z you get "${a.text.split("\n")[0].slice(0, 80)}" (routines/${name}.md; delete it to cancel).`);
+      try {
+        const f = setTimer(p, a.when, a.text);
+        return text(`Set: routines/${f} brings "${a.text.split("\n")[0].slice(0, 80)}" (delete the file to cancel).`);
+      } catch (e: any) {
+        return text(`Not set: ${e.message}.`);
+      }
     },
   });
 

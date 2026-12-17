@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, closedWorktrees, findCoordinator, handoffNotes, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
+import { HOME, closedWorktrees, findCoordinator, handoffNotes, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, readTask, register, setTimer, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
 
 const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
@@ -57,6 +57,15 @@ async function main() {
       const file = say(p, msg, from);
       if (!routine) console.log(`queued for ${p.name}: ${file}`); // a routine's stdout is itself a message: print nothing
       return;
+    }
+    case "at": {
+      // drover at [folder] KEY WHEN "text": wake task KEY's agent at WHEN (UTC HH:MM or YYYY-MM-DD HH:MM) with text
+      const hasFolder = rest.length > 3 && fs.existsSync(path.join(rest[0], "drover.json"));
+      const p = project(hasFolder ? rest.shift() : undefined);
+      const [key, when, ...words] = rest;
+      if (!key || !when || !words.length) throw new Error('usage: drover at [folder] KEY HH:MM "what to check"');
+      if (!readTask(p, key.toUpperCase())) throw new Error(`no task ${key}`);
+      return console.log(`Set: routines/${setTimer(p, when, words.join(" "), key.toUpperCase())}; ${key.toUpperCase()} is woken in its own session then.`);
     }
     case "wake": {
       // drover wake [folder] KEY "message": tell a task's agent, resuming its own session if it has stopped
@@ -139,6 +148,10 @@ async function main() {
             } else if (r.role) {
               const t = await spawnTask(p, { role: r.role, title: r.title, brief: r.body, routine: r.name }, parent);
               console.log(`${p.name}: ${r.name} started as ${t.key}`);
+            } else if (r.wake) {
+              const t = readTask(p, r.wake);
+              if (t && !["done", "dropped"].includes(t.state)) await wakeTask(p, r.wake, `Timer you set: ${r.body}`);
+              fs.rmSync(path.join(p.dir, "routines", `${r.name}.md`), { force: true });
             } else {
               say(p, r.body, `routine ${r.name}`);
               if (r.at && r.name.startsWith("at-")) fs.rmSync(path.join(p.dir, "routines", `${r.name}.md`), { force: true }); // a spent drover_at
@@ -242,6 +255,7 @@ async function main() {
   drover up [folder]                 start the coordinator (or say where it runs)
   drover restart [folder]            restart an idle coordinator in its own session, to load updated drover code
   drover say [folder] "text" [--from who]   message the coordinator (queued in inbox/)
+  drover at [folder] KEY HH:MM "text"  wake task KEY's agent at that UTC time (instead of waiting)
   drover ls [folder] [-a]            the coordinator and open tasks (-a: all)
   drover spawn [folder] --role R --title T --brief "..." | --brief-file F [--repo X] [--of KEY]
   drover worktree [folder] KEY REPO  give a running task its own worktree and branch from origin/main

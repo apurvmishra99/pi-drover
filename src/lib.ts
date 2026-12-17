@@ -281,7 +281,7 @@ export function say(p: Project, text: string, from = "owner") {
 // Scripts run in the project folder through `drover routine-run`, in their own herdr-core terminal, so a slow one
 // never holds up the minute timer. drover.json "routines" (name, every, prompt) are inbox routines too.
 
-export type RoutineFile = { name: string; schedule?: string; at?: string; role?: string; check?: string; run?: string; failAfter?: string; title: string; body: string; paused: boolean };
+export type RoutineFile = { name: string; schedule?: string; at?: string; role?: string; check?: string; run?: string; failAfter?: string; wake?: string; title: string; body: string; paused: boolean };
 
 export function loadRoutines(p: Project): RoutineFile[] {
   const out: RoutineFile[] = p.routines.map((r) => ({ name: r.name, schedule: everyToCron(r.every), title: r.name, body: r.prompt, paused: false }));
@@ -296,7 +296,7 @@ export function loadRoutines(p: Project): RoutineFile[] {
       const i = line.indexOf(":");
       if (i > 0) fm[line.slice(0, i).trim()] = line.slice(i + 1).trim();
     }
-    out.push({ name: f.slice(0, -3), schedule: fm.schedule, at: fm.at, role: fm.role, check: fm.check, run: fm.run, failAfter: fm.failAfter, title: fm.title ?? f.slice(0, -3), body: m[2].trim(), paused: fm.paused === "true" });
+    out.push({ name: f.slice(0, -3), schedule: fm.schedule, at: fm.at, role: fm.role, check: fm.check, run: fm.run, failAfter: fm.failAfter, wake: fm.wake, title: fm.title ?? f.slice(0, -3), body: m[2].trim(), paused: fm.paused === "true" });
   }
   return out;
 }
@@ -405,6 +405,7 @@ export async function spawnTask(p: Project, a: SpawnArgs, parent?: string): Prom
     (t.branch && !role.readOnly ? `Work in ${cwd} on branch ${t.branch}; commit as you go. ` : `Work in ${cwd}. `) +
     (role.readOnly ? "You are read-only: change nothing, report findings with a level (blocker, major, minor). " : "") +
     `${p.workerNotes} When you are done, end with a short report: what you did, how you checked it, links, open questions. ` +
+    `To check something later (a load, a deploy, a set time), never sleep or poll: run \`drover at ${key} HH:MM "what to check"\` (UTC), say so, and end your turn; drover wakes you in this session then. ` +
     "Leave the front matter of your task file alone (drover keeps it): your last message is your report. " +
     "A line you add to its Log starts with the output of `date -u '+%m-%d %H:%MZ'`, run as you write the line (never a time from memory).";
   let cmd = role.cmd.map((x) => (x === "{prompt}" ? prompt : x.replace(/^~(?=\/)/, HOME)));
@@ -639,4 +640,20 @@ export function lastUserText(session: string): string {
     return (typeof c === "string" ? c : (c ?? []).filter((x: any) => x.type === "text").map((x: any) => x.text).join("\n")).trim();
   }
   return "";
+}
+
+// A one-off timer (routines/at-*.md): at that minute drover tick puts its text in the coordinator's inbox, or, with
+// wake, sends it to that task's agent (resuming its session) so a worker can check something later without waiting.
+// when: HH:MM (the next one) or YYYY-MM-DD HH:MM, UTC. Returns the file name, or throws with the reason.
+export function setTimer(p: Project, when: string, text: string, wake?: string): string {
+  const short = /^\d\d?:\d\d$/.test(when.trim());
+  let at = short ? `${new Date().toISOString().slice(0, 10)} ${when.trim().padStart(5, "0")}` : when.trim();
+  let t = Date.parse(at.replace(" ", "T") + ":00Z");
+  if (!/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(at) || isNaN(t)) throw new Error("when is HH:MM or YYYY-MM-DD HH:MM (UTC)");
+  if (short && t + 60e3 <= Date.now()) at = new Date((t += 86400e3)).toISOString().slice(0, 16).replace("T", " ");
+  if (t + 60e3 <= Date.now()) throw new Error(`${at}Z has passed`);
+  const name = `at-${at.replace(/\D/g, "")}-${slugify((wake ? wake + " " : "") + text).slice(0, 30)}`.replace(/-$/, "");
+  fs.mkdirSync(path.join(p.dir, "routines"), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, "routines", `${name}.md`), `---\nat: ${at}\n${wake ? `wake: ${wake}\n` : ""}---\n${text.trim()}\n`);
+  return `${name}.md (at ${at}Z)`;
 }

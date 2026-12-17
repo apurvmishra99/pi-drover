@@ -130,8 +130,9 @@ export default function background(pi: ExtensionAPI) {
     const cmd: string = event.input.command;
     if (cmd.includes(MARK) || cmd.startsWith(wrapper)) return;
     // Chained short sleeps would still hold the turn: waiting is the background's job.
-    const sl = cmd.match(/(^|[;&|\s(])sleep\s+(\d+(?:\.\d+)?)/);
-    if (sl && Number(sl[2]) >= 5)
+    // a computed wait (sleep $((target-now)), sleep "$n") is the same wait: 17 Dec, an agent slept 85 min to a clock time
+    const sl = cmd.match(/(^|[;&|\s(])sleep\s+(\d+(?:\.\d+)?|["']?\$)/);
+    if (sl && (/\$/.test(sl[2]) || Number(sl[2]) >= 5))
       return { block: true, reason: "Don't wait in the foreground. Start the long thing (it moves to the background by itself after " +
         `${GRACE_S} s), then end your turn or do other work; its result comes back as a [background] message.` };
     const tag = `PIBG_${Math.random().toString(36).slice(2, 10)}`;
