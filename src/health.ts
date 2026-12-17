@@ -2,7 +2,7 @@
 // per concern ("OK" when none); exit 1 when there is a concern. Used by the owner's monitoring.
 import fs from "node:fs";
 import path from "node:path";
-import { cronMatches, findCoordinator, freeGb, hc, lastWritten, listTasks, liveTerminals, loadProject, loadRoutines, quietLimit, readState, registeredProjects } from "./lib.ts";
+import { closedWorktrees, cronMatches, findCoordinator, freeGb, hc, lastWritten, listTasks, liveTerminals, loadProject, loadRoutines, quietLimit, readState, registeredProjects } from "./lib.ts";
 
 export async function health(dirs: string[]) {
   const issues: string[] = [];
@@ -23,6 +23,8 @@ export async function health(dirs: string[]) {
       const mb = fs.statSync(s.coordinatorSession).size / 2 ** 20;
       if (mb > 60) issues.push(`${p.name}: coordinator session is ${mb.toFixed(0)} MB (rotate)`);
     }
+    const stale = closedWorktrees(p);
+    if (stale.length) issues.push(`${p.name}: ${stale.length} worktrees of closed tasks (${stale.slice(0, 8).join(", ")}${stale.length > 8 ? ", ..." : ""})`);
     const tasks = listTasks(p);
     for (const t of tasks) {
       const term = t.terminal ? live[t.terminal] : undefined;

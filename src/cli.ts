@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, findCoordinator, handoffNotes, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
+import { HOME, closedWorktrees, findCoordinator, handoffNotes, rememberPlacement, findProject, giveWorktree, hc, listTasks, liveTerminals, loadProject, loadRoutines, readState, register, registeredProjects, routineDue, routineRunning, say, spawnTask, startCoordinator, updateState, wakeTask } from "./lib.ts";
 
 const EXT = path.join(path.dirname(new URL(import.meta.url).pathname), "extension.ts");
 const BIN = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "drover");
@@ -165,6 +165,7 @@ async function main() {
         // What the old session knew that memory may not: its handoff notes (#28) and the timers it set (#27)
         const old = readState(p).coordinatorSession;
         const notes = old ? handoffNotes(old).map((n) => `- (${n.kind}, ${String(n.at).slice(5, 16).replace("T", " ")}Z) ${n.text}`) : [];
+        const stale = closedWorktrees(p);
         const timers = loadRoutines(p).filter((r) => r.at && !r.paused).map((r) => `- ${r.at}: ${r.body.replace(/\s+/g, " ").slice(0, 100)} (routines/${r.name}.md)`);
         rememberPlacement(p, (await hc(["get", c.address]).catch(() => ({})))?.labels);
         await hc(["kill", c.address]).catch(() => {});
@@ -174,7 +175,8 @@ async function main() {
         say(p, "Fresh session (daily rotation, so context stays small). Read memory/now.md, memory/lessons.md and AGENTS.md, " +
           "check drover_tasks and the newest files in inbox/.done/, then carry on. Nothing needs saying to the owner unless something is waiting on him." +
           `\n\nTimers already set (don't set them again):\n${timers.join("\n") || "- none"}` +
-          (notes.length ? `\n\nThe last session's handoff notes:\n${notes.join("\n")}` : ""), "drover");
+          (notes.length ? `\n\nThe last session's handoff notes:\n${notes.join("\n")}` : "") +
+          (stale.length ? `\n\nWorktrees of closed tasks still on disk (${stale.join(", ")}): remove each whose PR has merged or closed, or that has none, with drover_close <KEY> done remove_worktree; keep one whose PR is still open.` : ""), "drover");
         console.log(`${p.name}: coordinator rotated to ${addr}`);
       }
       return;

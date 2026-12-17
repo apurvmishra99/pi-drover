@@ -611,3 +611,11 @@ export function handoffNotes(session: string): { at: string; kind: string; text:
   const ends = ns.filter((n) => n.kind === "done").map((n) => String(n.text).trim()).filter((e) => e.length >= 8);
   return ns.filter((n) => n.kind !== "done" && !ends.some((e) => String(n.text).trim().startsWith(e)));
 }
+
+// Worktrees still on disk whose task is closed (done or dropped) or unknown (#29): a builder closed while its PR was open
+// keeps its worktree for comment wakes, and nothing brings it back up once the PR merges. Each costs 1 to 3 GB.
+export function closedWorktrees(p: Project): string[] {
+  if (!fs.existsSync(p.worktrees)) return [];
+  return fs.readdirSync(p.worktrees).filter((k) => fs.statSync(path.join(p.worktrees, k)).isDirectory())
+    .filter((k) => { const t = readTask(p, k); return !t || ["done", "dropped"].includes(t.state); }).sort();
+}
