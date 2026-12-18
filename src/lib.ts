@@ -336,7 +336,8 @@ export function routineDue(r: RoutineFile, last: number | undefined, now = Date.
   if (r.paused) return false;
   if (r.at) {
     const t = Date.parse(r.at.replace(" ", "T") + ":00Z");
-    return !last && now >= t && now - t < 86400e3;
+    // a run before this date (a routine re-dated for a new shift) doesn't count: only a run at or after it does
+    return (!last || last < t) && now >= t && now - t < 86400e3;
   }
   if (!r.schedule) return false;
   const minute = Math.floor(now / 60e3) * 60e3;
