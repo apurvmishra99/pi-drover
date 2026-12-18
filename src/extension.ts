@@ -151,7 +151,10 @@ export default function drover(pi: ExtensionAPI) {
     // A routine run that found nothing ends with a line "QUIET": close it here; the coordinator never wakes for it.
     // A woken builder that only replied (nothing to fix) ends the same way, but only once it has reported: a wake
     // that lands during its first turn must not swallow its first report (R-974, 2 Dec).
-    if (state === "finished" && (t.of?.startsWith("routine:") || reported) && /^\s*QUIET\b/m.test(screen.split("\n").slice(-15).join("\n"))) {
+    // ...nor one whose earlier report is still waiting in the news queue (#35: a review bot's comment a minute after
+    // the report ended QUIET, and the close dropped the report).
+    const unsent = queued.some((n) => n.key === key);
+    if (state === "finished" && !unsent && (t.of?.startsWith("routine:") || reported) && /^\s*QUIET\b/m.test(screen.split("\n").slice(-15).join("\n"))) {
       await hc(["kill", terminal]).catch(() => {});
       await hc(["rm", terminal]).catch(() => {});
       t.state = "done";
@@ -377,6 +380,13 @@ export default function drover(pi: ExtensionAPI) {
       if (!t) return text(`No task ${a.task}`);
       closing.add(t.key);
       setTimeout(() => closing.delete(t.key), 60e3);
+      // closing an agent that is mid-turn (woken after an earlier close, #36) loses whatever it was doing: say so
+      let midTurn = "";
+      if (t.terminal) {
+        const now = (await liveTerminals(p).catch(() => ({} as any)))[t.terminal];
+        const st = typeof now?.status === "string" ? now.status : now?.status?.state;
+        if (now?.state === "live" && st === "working") midTurn = ` Its agent was mid-turn when stopped; its last lines:\n${await tail(t.terminal, 15)}`;
+      }
       if (t.terminal) {
         await hc(["kill", t.terminal]).catch(() => {});
         await hc(["rm", t.terminal]).catch(() => {}); // a finished terminal would otherwise stay listed in hc forever
@@ -398,7 +408,8 @@ export default function drover(pi: ExtensionAPI) {
       t.state = a.outcome;
       logTask(t, `${a.outcome}${a.note ? `: ${a.note}` : ""}`);
       refreshStatus();
-      return text(`${t.key} ${a.outcome}.${wt}`);
+      if (midTurn) logTask(t, "closed while its agent was mid-turn");
+      return text(`${t.key} ${a.outcome}.${wt}${midTurn}`);
     },
   });
 
